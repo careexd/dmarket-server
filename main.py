@@ -294,3 +294,20 @@ async def sync_alerts(request: Request):
         for a in user_list:
             USER_ALERTS.append({**a, "chat_id": chat_id})
     return {"ok": True}
+@app.get("/api/debug")
+async def debug_tonapi():
+    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+    if TONAPI_KEY:
+        headers["Authorization"] = f"Bearer {TONAPI_KEY}"
+    test_url = f"{TON_API}accounts/search"
+    try:
+        async with httpx.AsyncClient(timeout=10.0, headers=headers) as client:
+            r = await client.get(test_url, params={"name": "Plush Pepe"})
+            return {
+                "url": test_url,
+                "has_key": bool(TONAPI_KEY),
+                "status_code": r.status_code,
+                "response_preview": r.text[:300]
+            }
+    except Exception as e:
+        return {"error": str(e), "url": test_url}
