@@ -4,10 +4,11 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
 
-GETGEMS_GQL = "https://getgems.io"
+GETGEMS_GQL = "".join(["https://", "api.getgems.io/graphql"])
+TON_API = "".join(["https://", "tonapi.io/v2/"])
+GG_NFT = "".join(["https://", "getgems.io/nft/"])
 GIFTS_CACHE = []
 
-# Все известные коллекции улучшенных подарков Telegram
 GIFT_KEYWORDS = [
     "pepe", "cap", "cupcake", "rocket", "calendar", "pop", "pot",
     "ramen", "snake", "stocking", "snoop", "board", "locket",
@@ -68,7 +69,6 @@ async def parse_live_markets():
                 raw_items = []
                 cursor = None
 
-                # Собираем до 800 активных лотов за один цикл
                 for _ in range(8):
                     payload = {
                         "query": QUERY_SEARCH,
@@ -129,10 +129,9 @@ async def parse_live_markets():
                             "image": img_url,
                             "lottie": "",
                             "bgGrad": "#181b22",
-                            "url": f"https://getgems.io{node['address']}"
+                            "url": GG_NFT + node["address"]
                         })
 
-                # Вычисляем минимальный реальный флор для каждой коллекции
                 floors = {}
                 for it in raw_items:
                     c = it["name"]
