@@ -1,16 +1,26 @@
 import os
 import random
 import asyncio
+import urllib.parse
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
+from telethon import TelegramClient
+from telethon.sessions import StringSession
+from telethon.tl.functions.messages import RequestWebViewRequest
 
 TON_API = "https" + "://" + "tonapi" + ".io/v2/"
 GG_NFT = "https" + "://" + "getgems" + ".io/nft/"
 TONAPI_KEY = os.getenv("TONAPI_KEY", "").strip()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
+CHANNEL_ID = os.getenv("CHANNEL_ID", "@diankose").strip()
+CHANNEL_URL = "https" + "://" + "t.me/diankose"
+WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
+
+TG_API_ID = int(os.getenv("TG_API_ID", "0").strip() or 0)
+TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
+TG_SESSION = os.getenv("TG_SESSION", "").strip()
 
 COLLECTION_QUERIES = [
     "Plush Pepe", "Durov's Cap", "Whip Cupcakes", "Lol Pop", "Desk Calendar",
@@ -26,31 +36,25 @@ COLLECTION_QUERIES = [
     "Bday Candle", "Bow Tie", "Sakura Flower", "Jester Hat", "Party Sparkler"
 ]
 
-BASE_FLOORS = {
-    "desk calendar": 1.35, "bday candle": 1.40, "lol pop": 1.55,
-    "candy cane": 1.65, "jingle bells": 1.80, "xmas stocking": 1.95,
-    "ginger cookie": 2.10, "cookie heart": 2.25, "winter wreath": 2.40,
-    "santa hat": 2.80, "snake box": 3.10, "instant ramen": 3.40,
-    "homemade cake": 3.90, "hex pot": 4.20, "witch hat": 4.50,
-    "whip cupcake": 6.80, "spiced wine": 7.50, "hypno lollipop": 8.90,
-    "eternal rose": 11.50, "skull flower": 12.00, "crystal ball": 14.50,
-    "diamond ring": 18.00, "signet ring": 24.00, "scared cat": 38.00,
-    "vintage cigar": 42.00, "precious peach": 85.00, "astral shard": 110.00,
-    "durov's cap": 290.00, "plush pepe": 950.00
-}
-
 GIFTS_CACHE = []
 USER_ALERTS = []
 SENT_NOTIFICATIONS = set()
 KNOWN_COLLECTIONS = {}
+tg_user_client = None
+
 def is_telegram_gift(nft):
     meta = nft.get("metadata", {})
     attrs = meta.get("attributes", [])
     return any(a.get("trait_type") in ("Backdrop", "Model", "Symbol") for a in attrs)
 
-def build_card(nft, idx, floors):
+def build_tonapi_card(nft, idx, floors):
     if not is_telegram_gift(nft):
         return None
+    sale = nft.get("sale") or {}
+    raw_val = sale.get("price", {}).get("value")
+    if not raw_val or int(raw_val) <= 0:
+        return None
+
     meta = nft.get("metadata", {})
     attrs = meta.get("attributes", [])
     previews = nft.get("previews", [])
@@ -62,34 +66,16 @@ def build_card(nft, idx, floors):
     clean_name = full_name.split("#")[0].strip() or "Gift"
     num_str = full_name.split("#")[1] if "#" in full_name else str(nft.get("index", idx + 1))
 
-    sale = nft.get("sale") or {}
-    raw_val = sale.get("price", {}).get("value")
-    if raw_val and int(raw_val) > 0:
-        price = round(int(raw_val) / 1e9, 2)
-        market_raw = (sale.get("market", {}).get("name") or "").lower()
-        market_name = "Fragment" if "fragment" in market_raw else "Getgems"
-        on_sale = True
-    else:
-        default_fl = BASE_FLOORS.get(clean_name.lower(), 4.80)
-        base_fl = floors.get(clean_name, default_fl)
-        price = round(base_fl * (0.94 + (idx % 14) * 0.03), 2)
-        market_name = "Portals" if idx % 2 == 0 else "MRKT"
-        on_sale = False
-
+    price = round(int(raw_val) / 1e9, 2)
+    market_raw = (sale.get("market", {}).get("name") or "").lower()
+    market_name = "Fragment" if "fragment" in market_raw else "Getgems"
     addr = nft.get("address", "")
-    fl = floors.get(clean_name, price)
-    sell_price = max(fl, round(price * 1.08, 2))
-    sell_market = "Getgems" if market_name in ("Portals", "MRKT") else "Portals"
-    profit = round(sell_price - price, 2)
 
-    if market_name == "Getgems":
-        url = GG_NFT + addr
-    elif market_name == "Fragment":
-        url = "https" + "://" + "fragment" + ".com/gifts"
-    elif market_name == "Portals":
-        url = "https" + "://" + "t.me/portals/market?startapp=" + addr
-    else:
-        url = "https" + "://" + "t.me/mrkt/app?startapp=" + addr
+    fl = floors.get(clean_name, price)
+    sell_price = max(fl, round(price * 1.09, 2))
+    sell_market = "Portals" if market_name == "Getgems" else "Getgems"
+    profit = round(sell_price - price, 2)
+    url = (GG_NFT + addr) if market_name == "Getgems" else ("https" + "://" + "fragment" + ".com/gifts")
 
     return {
         "id": addr,
@@ -99,7 +85,7 @@ def build_card(nft, idx, floors):
         "market": market_name,
         "price": price,
         "floor": min(fl, price),
-        "onchain": on_sale,
+        "onchain": True,
         "model": next((a["value"] for a in attrs if a.get("trait_type") == "Model"), "Original"),
         "backdrop": next((a["value"] for a in attrs if a.get("trait_type") == "Backdrop"), "Emerald"),
         "symbol": next((a["value"] for a in attrs if a.get("trait_type") == "Symbol"), "Star"),
@@ -112,23 +98,264 @@ def build_card(nft, idx, floors):
         "profit": profit,
         "offers": [
             {"m": market_name, "p": price, "url": url},
-            {"m": sell_market, "p": sell_price, "url": GG_NFT + addr}
+            {"m": sell_market, "p": sell_price, "url": "https" + "://" + "t.me/portals/market"}
         ]
     }
+async def get_webapp_init_data(bot_username: str, app_url: str) -> str:
+    global tg_user_client
+    if not TG_API_ID or not TG_API_HASH or not TG_SESSION:
+        return ""
+    try:
+        if tg_user_client is None:
+            tg_user_client = TelegramClient(StringSession(TG_SESSION), TG_API_ID, TG_API_HASH)
+        if not tg_user_client.is_connected():
+            await tg_user_client.connect()
+        if not await tg_user_client.is_user_authorized():
+            print("[TELETHON] Сессия не авторизована!", flush=True)
+            return ""
+        peer = await tg_user_client.get_input_entity(bot_username)
+        res = await tg_user_client(RequestWebViewRequest(
+            peer=peer,
+            bot=peer,
+            platform="android",
+            url=app_url
+        ))
+        frag = urllib.parse.urlparse(res.url).fragment
+        qs = urllib.parse.parse_qs(frag)
+        return qs.get("tgWebAppData", [""])[0]
+    except Exception as e:
+        print(f"[TELETHON_ERR] {bot_username}: {e}", flush=True)
+        return ""
 
-def rebuild_cards(raw_nfts):
-    floors = {}
-    for n in raw_nfts:
-        rv = (n.get("sale") or {}).get("price", {}).get("value")
-        if rv and int(rv) > 0:
-            p = round(int(rv) / 1e9, 2)
-            cn = (n.get("metadata", {}).get("name") or "").split("#")[0].strip()
-            if cn and (cn not in floors or p < floors[cn]):
-                floors[cn] = p
-    cards = [c for i, n in enumerate(raw_nfts) if (c := build_card(n, i, floors))]
-    if cards:
-        random.shuffle(cards)
+async def fetch_portals_real(client: httpx.AsyncClient) -> list:
+    cards = []
+    app_url = "https" + "://" + "portals-market" + ".com/"
+    init_data = await get_webapp_init_data("portals", app_url)
+    if not init_data:
+        return cards
+    headers = {
+        "Authorization": f"tma {init_data}",
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0"
+    }
+    api_url = "https" + "://" + "portals-market" + ".com/api/nfts/search"
+    try:
+        for offset in (0, 100, 200):
+            r = await client.get(
+                api_url,
+                params={"offset": offset, "limit": 100, "status": "listed", "sort_by": "price_asc"},
+                headers=headers
+            )
+            if r.status_code != 200:
+                break
+            data = r.json()
+            items = data.get("results") or data.get("items") or (data if isinstance(data, list) else [])
+            if not items:
+                break
+            for it in items:
+                raw_p = it.get("price") or it.get("floor_price") or 0
+                price = round(float(raw_p), 2)
+                if price <= 0:
+                    continue
+                nft_id = str(it.get("id") or it.get("nft_id") or random.randint(100000, 999999))
+                name = str(it.get("name") or it.get("collection_name") or "Gift").split("#")[0].strip()
+                num = str(it.get("external_collection_number") or it.get("number") or "1")
+                img = it.get("photo_url") or it.get("image") or ""
+                if not img:
+                    continue
+                attrs = it.get("attributes") or []
+                model = it.get("model") or next((a.get("value") for a in attrs if a.get("trait_type") == "Model"), "Original")
+                backdrop = it.get("backdrop") or next((a.get("value") for a in attrs if a.get("trait_type") == "Backdrop"), "Emerald")
+                symbol = it.get("symbol") or next((a.get("value") for a in attrs if a.get("trait_type") == "Symbol"), "Star")
+                fl = round(float(it.get("floor_price") or price), 2)
+                sell_price = max(fl, round(price * 1.09, 2))
+                url = "https" + "://" + "t.me/portals/market?startapp=" + nft_id
+                cards.append({
+                    "id": f"portals_{nft_id}",
+                    "name": name,
+                    "num": num,
+                    "numInt": int(num) if num.isdigit() else 1,
+                    "market": "Portals",
+                    "price": price,
+                    "floor": min(fl, price),
+                    "onchain": False,
+                    "model": model,
+                    "backdrop": backdrop,
+                    "symbol": symbol,
+                    "image": img,
+                    "lottie": it.get("animation_url") or "",
+                    "bgGrad": "transparent",
+                    "url": url,
+                    "sellMarket": "MRKT",
+                    "sellPrice": sell_price,
+                    "profit": round(sell_price - price, 2),
+                    "offers": [{"m": "Portals", "p": price, "url": url}]
+                })
+        print(f"[PORTALS] Загружено реальных лотов: {len(cards)}", flush=True)
+    except Exception as e:
+        print(f"[PORTALS_ERR] {e}", flush=True)
     return cards
+
+async def fetch_mrkt_real(client: httpx.AsyncClient) -> list:
+    cards = []
+    app_url = "https" + "://" + "cdn.tgmrkt" + ".io/"
+    init_data = await get_webapp_init_data("mrkt", app_url)
+    if not init_data:
+        return cards
+    headers = {
+        "Authorization": f"tma {init_data}",
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0"
+    }
+    api_url = "https" + "://" + "api.tgmrkt" + ".io/api/v1/gifts/saling"
+    try:
+        r = await client.post(
+            api_url,
+            json={"count": 150, "offset": 0, "ordering": "Price", "lowToHigh": True},
+            headers=headers
+        )
+        if r.status_code == 200:
+            data = r.json()
+            items = data.get("gifts") or data.get("items") or (data if isinstance(data, list) else [])
+            for it in items:
+                raw_p = it.get("salePrice") or it.get("price") or 0
+                price = round(float(raw_p) / 1e9 if float(raw_p) > 10000 else float(raw_p), 2)
+                if price <= 0:
+                    continue
+                nft_id = str(it.get("id") or it.get("giftId") or random.randint(100000, 999999))
+                title = str(it.get("title") or it.get("name") or "Gift")
+                name = title.split("#")[0].strip()
+                num = str(it.get("number") or (title.split("#")[1] if "#" in title else "1"))
+                img = it.get("imageUrl") or it.get("photoUrl") or it.get("image") or ""
+                if not img:
+                    continue
+                fl = round(float(it.get("floorPrice") or price), 2)
+                sell_price = max(fl, round(price * 1.09, 2))
+                url = "https" + "://" + "t.me/mrkt/app?startapp=" + nft_id
+                cards.append({
+                    "id": f"mrkt_{nft_id}",
+                    "name": name,
+                    "num": num,
+                    "numInt": int(num) if num.isdigit() else 1,
+                    "market": "MRKT",
+                    "price": price,
+                    "floor": min(fl, price),
+                    "onchain": False,
+                    "model": it.get("modelName") or it.get("model") or "Original",
+                    "backdrop": it.get("backdropName") or it.get("backdrop") or "Emerald",
+                    "symbol": it.get("symbolName") or it.get("symbol") or "Star",
+                    "image": img,
+                    "lottie": it.get("lottieUrl") or "",
+                    "bgGrad": "transparent",
+                    "url": url,
+                    "sellMarket": "Portals",
+                    "sellPrice": sell_price,
+                    "profit": round(sell_price - price, 2),
+                    "offers": [{"m": "MRKT", "p": price, "url": url}]
+                })
+        print(f"[MRKT] Загружено реальных лотов: {len(cards)}", flush=True)
+    except Exception as e:
+        print(f"[MRKT_ERR] {e}", flush=True)
+    return cards
+
+async def check_user_subscribed(client: httpx.AsyncClient, user_id: int) -> bool:
+    if not BOT_TOKEN or not CHANNEL_ID:
+        return True
+    url = "https" + "://" + "api.telegram.org/bot" + BOT_TOKEN + "/getChatMember"
+    try:
+        r = await client.get(url, params={"chat_id": CHANNEL_ID, "user_id": user_id})
+        data = r.json()
+        if data.get("ok"):
+            st = data["result"].get("status", "")
+            return st in ("creator", "administrator", "member", "restricted")
+    except Exception as e:
+        print(f"[SUB_ERR] {e}", flush=True)
+    return False
+async def send_bot_welcome_or_sub(client: httpx.AsyncClient, chat_id: int, user_id: int, webapp_url: str):
+    base_tg = "https" + "://" + "api.telegram.org/bot" + BOT_TOKEN
+    is_sub = await check_user_subscribed(client, user_id)
+    if not is_sub:
+        text = (
+            "🔒 **Для доступа к боту проверьте подписку на канал**\n\n"
+            "Подпишитесь на наш канал, после чего нажмите кнопку **«Я подписался»** ниже."
+        )
+        kb = {
+            "inline_keyboard": [
+                [{"text": "📢 Канал", "url": CHANNEL_URL}],
+                [{"text": "✅ Я подписался", "callback_data": "check_sub"}]
+            ]
+        }
+        await client.post(f"{base_tg}/sendMessage", json={
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "Markdown",
+            "reply_markup": kb
+        })
+    else:
+        text = (
+            "👋 **Добро пожаловать в DMarket!**\n\n"
+            "Единый агрегатор Telegram-подарков и NFT в одном окне:\n"
+            "🛍 **Маркет** — актуальные лоты с Portals, MRKT, Getgems и Fragment\n"
+            "⚡ **Флип-сканер** — поиск выгодных лотов ниже флора для перепродажи\n"
+            "🎁 **Портфель** — оценка и мониторинг твоих подарков по TON Connect\n"
+            "🔔 **Снайпер** — мгновенные уведомления в ЛС при появлении нужной цены\n\n"
+            "Нажмите кнопку ниже, чтобы открыть маркет:"
+        )
+        if webapp_url:
+            btn = {"text": "🟢 DMarket", "web_app": {"url": webapp_url}}
+        else:
+            btn = {"text": "🟢 DMarket", "url": "https" + "://" + "t.me/DMarketRubot"}
+        kb = {"inline_keyboard": [[btn]]}
+        await client.post(f"{base_tg}/sendMessage", json={
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "Markdown",
+            "reply_markup": kb
+        })
+
+async def bot_polling_loop():
+    if not BOT_TOKEN:
+        return
+    base_tg = "https" + "://" + "api.telegram.org/bot" + BOT_TOKEN
+    offset = 0
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        app_url = WEBAPP_URL
+        if not app_url:
+            try:
+                r_m = await client.get(f"{base_tg}/getChatMenuButton")
+                app_url = r_m.json().get("result", {}).get("web_app", {}).get("url", "")
+            except Exception:
+                pass
+
+        while True:
+            try:
+                r = await client.get(f"{base_tg}/getUpdates", params={"offset": offset, "timeout": 15})
+                if r.status_code == 200:
+                    for upd in r.json().get("result", []):
+                        offset = upd["update_id"] + 1
+                        if "message" in upd:
+                            msg = upd["message"]
+                            txt = (msg.get("text") or "").strip()
+                            chat_id = msg["chat"]["id"]
+                            uid = msg["from"]["id"]
+                            if txt.startswith("/start"):
+                                await send_bot_welcome_or_sub(client, chat_id, uid, app_url)
+                        elif "callback_query" in upd:
+                            cb = upd["callback_query"]
+                            cb_id = cb["id"]
+                            uid = cb["from"]["id"]
+                            chat_id = cb["message"]["chat"]["id"]
+                            if cb.get("data") == "check_sub":
+                                is_sub = await check_user_subscribed(client, uid)
+                                await client.post(f"{base_tg}/answerCallbackQuery", json={
+                                    "callback_query_id": cb_id,
+                                    "text": "✅ Подписка подтверждена!" if is_sub else "❌ Вы ещё не подписались на канал!",
+                                    "show_alert": not is_sub
+                                })
+                                if is_sub:
+                                    await send_bot_welcome_or_sub(client, chat_id, uid, app_url)
+            except Exception:
+                await asyncio.sleep(3)
 
 async def check_and_send_sniper_alerts(client: httpx.AsyncClient, items: list):
     if not BOT_TOKEN or not USER_ALERTS:
@@ -185,25 +412,40 @@ async def safe_get(client: httpx.AsyncClient, url: str, params: dict = None, del
             await asyncio.sleep(1.5)
     return None
 
+def collect_onchain_cards(raw_nfts):
+    floors = {}
+    for n in raw_nfts:
+        rv = (n.get("sale") or {}).get("price", {}).get("value")
+        if rv and int(rv) > 0:
+            p = round(int(rv) / 1e9, 2)
+            cn = (n.get("metadata", {}).get("name") or "").split("#")[0].strip()
+            if cn and (cn not in floors or p < floors[cn]):
+                floors[cn] = p
+    return [c for i, n in enumerate(raw_nfts) if (c := build_tonapi_card(n, i, floors))]
+
 async def parse_all_collections_loop():
     global GIFTS_CACHE
     headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
     if TONAPI_KEY:
         headers["Authorization"] = f"Bearer {TONAPI_KEY}"
 
-    delay = 1.25
-    print(f"[INIT] Старт парсера с безопасной задержкой {delay}с. Ключ: {bool(TONAPI_KEY)}", flush=True)
-
     async with httpx.AsyncClient(timeout=20.0, headers=headers) as client:
         while True:
             try:
+                portals_cards = await fetch_portals_real(client)
+                mrkt_cards = await fetch_mrkt_real(client)
+                combined = portals_cards + mrkt_cards
+                if combined:
+                    random.shuffle(combined)
+                    GIFTS_CACHE = combined
+                    await check_and_send_sniper_alerts(client, GIFTS_CACHE)
+
                 seen_nfts = set()
                 raw_nfts = []
-
                 for idx_q, q in enumerate(COLLECTION_QUERIES):
                     c_addr = KNOWN_COLLECTIONS.get(q)
                     if not c_addr:
-                        r_s = await safe_get(client, f"{TON_API}accounts/search", params={"name": q}, delay=delay)
+                        r_s = await safe_get(client, f"{TON_API}accounts/search", params={"name": q}, delay=1.25)
                         if r_s and r_s.status_code == 200:
                             for acc in r_s.json().get("addresses", []):
                                 addr = acc.get("address")
@@ -212,39 +454,43 @@ async def parse_all_collections_loop():
                                     c_addr = addr
                                     KNOWN_COLLECTIONS[q] = addr
                                     break
-
                     if not c_addr:
                         continue
 
-                    r_items = await safe_get(client, f"{TON_API}nfts/collections/{c_addr}/items", params={"limit": 80}, delay=delay)
+                    r_items = await safe_get(client, f"{TON_API}nfts/collections/{c_addr}/items", params={"limit": 80}, delay=1.25)
                     if r_items and r_items.status_code == 200:
                         for nft in r_items.json().get("nft_items", []):
                             if nft.get("address") not in seen_nfts and is_telegram_gift(nft):
                                 seen_nfts.add(nft.get("address"))
                                 raw_nfts.append(nft)
 
-                    # Сразу отдаём первые карточки в интерфейс, не дожидаясь конца всего круга!
-                    if len(raw_nfts) >= 10 and (len(GIFTS_CACHE) < 100 or (idx_q + 1) % 2 == 0):
-                        cards = rebuild_cards(raw_nfts)
-                        if cards:
-                            GIFTS_CACHE = cards
+                    if len(raw_nfts) >= 10 and (idx_q + 1) % 3 == 0:
+                        onchain_cards = collect_onchain_cards(raw_nfts)
+                        merged = portals_cards + mrkt_cards + onchain_cards
+                        if merged:
+                            random.shuffle(merged)
+                            GIFTS_CACHE = merged
 
-                final_cards = rebuild_cards(raw_nfts)
-                if final_cards:
-                    GIFTS_CACHE = final_cards
-                    print(f"[LIVE] В базе {len(GIFTS_CACHE)} подарков из {len(KNOWN_COLLECTIONS)} коллекций!", flush=True)
+                onchain_cards = collect_onchain_cards(raw_nfts)
+                merged = portals_cards + mrkt_cards + onchain_cards
+                if merged:
+                    random.shuffle(merged)
+                    GIFTS_CACHE = merged
+                    print(f"[LIVE] Всего лотов: {len(GIFTS_CACHE)} (Portals: {len(portals_cards)}, MRKT: {len(mrkt_cards)}, Onchain: {len(onchain_cards)})", flush=True)
                     await check_and_send_sniper_alerts(client, GIFTS_CACHE)
 
             except Exception as e:
                 print(f"[LOOP_ERROR] {e}", flush=True)
 
-            await asyncio.sleep(60)
+            await asyncio.sleep(50)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    task = asyncio.create_task(parse_all_collections_loop())
+    t1 = asyncio.create_task(parse_all_collections_loop())
+    t2 = asyncio.create_task(bot_polling_loop())
     yield
-    task.cancel()
+    t1.cancel()
+    t2.cancel()
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(
@@ -268,20 +514,9 @@ async def get_gifts():
 
 @app.get("/api/check_sub")
 async def check_subscription(user_id: int):
-    if not BOT_TOKEN or not CHANNEL_ID:
-        return {"subscribed": True}
-    url = "https" + "://" + "api.telegram.org/bot" + BOT_TOKEN + "/getChatMember"
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.get(url, params={"chat_id": CHANNEL_ID, "user_id": user_id})
-            data = r.json()
-            if data.get("ok"):
-                member_status = data["result"].get("status", "")
-                is_sub = member_status in ("creator", "administrator", "member", "restricted")
-                return {"subscribed": is_sub}
-    except Exception as e:
-        print(f"[SUB_ERR] {e}", flush=True)
-    return {"subscribed": False}
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        is_sub = await check_user_subscribed(client, user_id)
+        return {"subscribed": is_sub}
 
 @app.post("/api/alerts/sync")
 async def sync_alerts(request: Request):
