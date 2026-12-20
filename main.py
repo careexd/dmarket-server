@@ -4,9 +4,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
 
-GETGEMS_GQL = "".join(["https://", "api.getgems.io/graphql"])
-TON_API = "".join(["https://", "tonapi.io/v2/"])
-GG_NFT = "".join(["https://", "getgems.io/nft/"])
+GETGEMS_GQL = "https" + "://" + "api." + "getgems" + ".io/graphql"
+TON_API = "https" + "://" + "tonapi" + ".io/v2/"
+GG_NFT = "https" + "://" + "getgems" + ".io/nft/"
 GIFTS_CACHE = []
 
 GIFT_KEYWORDS = [
