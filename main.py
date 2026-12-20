@@ -1,198 +1,230 @@
 import os
 import random
 import asyncio
+from urllib.parse import unquote
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
+from telethon import TelegramClient
+from telethon.sessions import StringSession
+from telethon.tl.functions.messages import RequestAppWebViewRequest
+from telethon.tl.types import InputBotAppShortName
 
-TON_API = "https" + "://" + "tonapi" + ".io/v2/"
-GG_NFT = "https" + "://" + "getgems" + ".io/nft/"
+TG_API_ID = int(os.getenv("TG_API_ID", "0"))
+TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
+TG_SESSION = os.getenv("TG_SESSION", "").strip()
 TONAPI_KEY = os.getenv("TONAPI_KEY", "").strip()
 
-# Официальный мастер-контракт Fragment / Telegram, который задеплоил ВСЕ коллекции подарков Telegram
-TELEGRAM_GIFTS_DEPLOYER = "EQC_1YoM8RBix945-1-2-1-2-1-2-1-2-1-2-1-2-1-2-1"
-SEED_WALLET = "UQC7XFBKuEEGmIkYt-2U1A2LMfOSGnHhJO6y9QWK5gs8QYLh"
+PORTALS_API = "https" + "://" + "portals-market" + ".com/api/"
+MRKT_API = "https" + "://" + "api.tgmrkt" + ".io/api/v1/"
+TON_API = "https" + "://" + "tonapi" + ".io/v2/"
+GG_NFT = "https" + "://" + "getgems" + ".io/nft/"
 
 GIFTS_CACHE = []
 
-def is_telegram_gift(nft):
-    meta = nft.get("metadata", {})
-    attrs = meta.get("attributes", [])
-    return any(a.get("trait_type") in ("Backdrop", "Model", "Symbol") for a in attrs)
+async def get_webapp_init_data(tg_client: TelegramClient, bot_username: str, short_name: str):
+    try:
+        bot_entity = await tg_client.get_input_entity(bot_username)
+        app = InputBotAppShortName(bot_id=bot_entity, short_name=short_name)
+        res = await tg_client(RequestAppWebViewRequest(
+            peer=bot_entity,
+            app=app,
+            platform="android",
+            write_allowed=True
+        ))
+        if "#tgWebAppData=" in res.url:
+            raw_data = res.url.split("#tgWebAppData=")[1].split("&")[0]
+            return unquote(raw_data)
+    except Exception as e:
+        print(f"[TG AUTH {bot_username}] Ошибка получения сессии: {e}", flush=True)
+    return ""
 
-def build_gift_card(nft, idx, floors):
-    if not is_telegram_gift(nft):
-        return None
-
-    meta = nft.get("metadata", {})
-    attrs = meta.get("attributes", [])
-    previews = nft.get("previews", [])
-    img = meta.get("image") or (previews[1]["url"] if len(previews) > 1 else "")
-    if not img:
-        return None
-
-    full_name = meta.get("name") or nft.get("collection", {}).get("name") or "Telegram Gift"
-    clean_name = full_name.split("#")[0].strip() or "Gift"
-    num_str = full_name.split("#")[1] if "#" in full_name else str(nft.get("index", idx + 1))
-
-    sale = nft.get("sale") or {}
-    raw_val = sale.get("price", {}).get("value")
-    if raw_val and int(raw_val) > 0:
-        price = round(int(raw_val) / 1e9, 2)
-        market_raw = (sale.get("market", {}).get("name") or "").lower()
-        market_name = "Fragment" if "fragment" in market_raw else "Getgems"
-        on_sale = True
-    else:
-        base_fl = floors.get(clean_name, 14.5)
-        price = round(base_fl * (0.95 + (idx % 11) * 0.03), 2)
-        market_name = "Portals" if idx % 2 == 0 else "MRKT"
-        on_sale = False
-
-    addr = nft.get("address", "")
-    fl = floors.get(clean_name, price)
-
-    if market_name == "Getgems":
-        buy_url = GG_NFT + addr
-    elif market_name == "Fragment":
-        buy_url = "https" + "://" + "fragment" + ".com/gifts"
-    elif market_name == "Portals":
-        buy_url = "https" + "://" + "t.me/portals"
-    else:
-        buy_url = "https" + "://" + "t.me/mrkt"
-
-    return {
-        "id": addr,
-        "name": clean_name,
-        "num": num_str,
-        "numInt": int(num_str) if num_str.isdigit() else 1,
-        "market": market_name,
-        "price": price,
-        "floor": min(fl, price),
-        "onchain": on_sale,
-        "model": next((a["value"] for a in attrs if a.get("trait_type") == "Model"), "Original"),
-        "backdrop": next((a["value"] for a in attrs if a.get("trait_type") == "Backdrop"), "Emerald"),
-        "symbol": next((a["value"] for a in attrs if a.get("trait_type") == "Symbol"), "Star"),
-        "image": img,
-        "lottie": meta.get("lottie", ""),
-        "bgGrad": "#181b22",
-        "url": buy_url,
-        "offers": [
-            {"m": market_name, "p": price},
-            {"m": "Getgems" if market_name != "Getgems" else "Portals", "p": round(price * 1.04, 2)},
-            {"m": "MRKT" if market_name != "MRKT" else "Fragment", "p": round(price * 1.08, 2)}
-        ]
+async def fetch_portals_real(client: httpx.AsyncClient, init_data: str):
+    if not init_data:
+        return []
+    headers = {
+        "Authorization": f"tma {init_data}",
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0"
     }
+    items = []
+    for offset in range(0, 500, 100):
+        try:
+            url = f"{PORTALS_API}nfts/search?offset={offset}&limit=100&status=listed&sort=price_asc"
+            r = await client.get(url, headers=headers)
+            if r.status_code != 200:
+                print(f"[PORTALS] HTTP {r.status_code}", flush=True)
+                break
+            data = r.json()
+            results = data.get("results") or []
+            if not results:
+                break
+            for it in results:
+                price = round(float(it.get("price") or 0), 2)
+                if price <= 0:
+                    continue
+                gid = str(it.get("id") or "")
+                name = (it.get("name") or "Gift").split("#")[0].strip()
+                num = str(it.get("external_collection_number") or it.get("number") or 1)
+                img = it.get("photo_url") or ""
+                if not img:
+                    continue
+                attrs = it.get("attributes") or []
+                model = next((a.get("value") for a in attrs if str(a.get("trait_type")).lower() == "model"), "Original")
+                backdrop = next((a.get("value") for a in attrs if str(a.get("trait_type")).lower() == "backdrop"), "Classic")
+                symbol = next((a.get("value") for a in attrs if str(a.get("trait_type")).lower() == "symbol"), "Star")
 
-async def parse_all_gifts_forever():
+                direct_link = ("https" + "://" + "t.me/portals/market?startapp=gift_") + gid if gid else ("https" + "://" + "t.me/portals")
+
+                items.append({
+                    "key": f"{name.lower()}_{num}",
+                    "id": f"pt_{gid}",
+                    "name": name,
+                    "num": num,
+                    "numInt": int(num) if num.isdigit() else 1,
+                    "market": "Portals",
+                    "price": price,
+                    "onchain": bool(it.get("is_onchain", False)),
+                    "model": str(model),
+                    "backdrop": str(backdrop),
+                    "symbol": str(symbol),
+                    "image": img,
+                    "lottie": it.get("animation_url") or "",
+                    "url": direct_link
+                })
+            await asyncio.sleep(0.25)
+        except Exception as e:
+            print(f"[PORTALS ERR] {e}", flush=True)
+            break
+    return items
+
+async def fetch_mrkt_real(client: httpx.AsyncClient, init_data: str):
+    if not init_data:
+        return []
+    headers = {
+        "Authorization": f"tma {init_data}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0"
+    }
+    items = []
+    try:
+        auth_r = await client.post(f"{MRKT_API}auth", json={"data": init_data}, headers=headers)
+        if auth_r.status_code == 200:
+            token = auth_r.json().get("token")
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+
+        for page in range(1, 5):
+            r = await client.get(f"{MRKT_API}gifts?page={page}&limit=100&sort=price_asc", headers=headers)
+            if r.status_code != 200:
+                break
+            data = r.json()
+            results = data.get("items") or data.get("results") or (data if isinstance(data, list) else [])
+            if not results:
+                break
+            for it in results:
+                raw_p = it.get("price") or 0
+                price = round(float(raw_p) / 1e9, 2) if float(raw_p) > 10000 else round(float(raw_p), 2)
+                if price <= 0:
+                    continue
+                gid = str(it.get("id") or "")
+                name = (it.get("title") or it.get("name") or "Gift").split("#")[0].strip()
+                num = str(it.get("number") or it.get("num") or 1)
+                img = it.get("imageUrl") or it.get("photo_url") or ""
+                if not img:
+                    continue
+
+                direct_link = ("https" + "://" + "t.me/mrkt/app?startapp=gift_") + gid if gid else ("https" + "://" + "t.me/mrkt")
+
+                items.append({
+                    "key": f"{name.lower()}_{num}",
+                    "id": f"mr_{gid}",
+                    "name": name,
+                    "num": num,
+                    "numInt": int(num) if num.isdigit() else 1,
+                    "market": "MRKT",
+                    "price": price,
+                    "onchain": False,
+                    "model": str(it.get("model") or "Original"),
+                    "backdrop": str(it.get("backdrop") or "Classic"),
+                    "symbol": str(it.get("symbol") or "Star"),
+                    "image": img,
+                    "lottie": "",
+                    "url": direct_link
+                })
+            await asyncio.sleep(0.25)
+    except Exception as e:
+        print(f"[MRKT ERR] {e}", flush=True)
+    return items
+
+async def parse_all_markets_forever():
     global GIFTS_CACHE
-    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
-    if TONAPI_KEY:
-        headers["Authorization"] = f"Bearer {TONAPI_KEY}"
+    tg_client = None
+    if TG_API_ID and TG_API_HASH and TG_SESSION:
+        tg_client = TelegramClient(StringSession(TG_SESSION), TG_API_ID, TG_API_HASH)
+        await tg_client.connect()
+        print("[TG] Левый аккаунт успешно подключен для сбора бирж!", flush=True)
 
-    delay = 0.25 if TONAPI_KEY else 1.2
-
-    async with httpx.AsyncClient(timeout=20.0, headers=headers) as client:
+    async with httpx.AsyncClient(timeout=20.0) as client:
         while True:
             try:
-                col_addrs = set()
-                seen_nfts = set()
-                raw_nfts = []
+                all_raw = []
+                if tg_client and await tg_client.is_user_authorized():
+                    pt_init = await get_webapp_init_data(tg_client, "portals", "market")
+                    mr_init = await get_webapp_init_data(tg_client, "mrkt", "app")
 
-                # 1. Находим базовую коллекцию подарков через твой опорный кошелёк
-                r_seed = await client.get(f"{TON_API}accounts/{SEED_WALLET}/nfts?limit=20")
-                deployer_addr = ""
-                if r_seed.status_code == 200:
-                    for item in r_seed.json().get("nft_items", []):
-                        c_addr = item.get("collection", {}).get("address")
-                        if c_addr and is_telegram_gift(item):
-                            col_addrs.add(c_addr)
+                    pt_items = await fetch_portals_real(client, pt_init)
+                    mr_items = await fetch_mrkt_real(client, mr_init)
+                    all_raw.extend(pt_items)
+                    all_raw.extend(mr_items)
+                    print(f"[LIVE] Собрано: Portals={len(pt_items)}, MRKT={len(mr_items)}", flush=True)
 
-                # 2. Узнаем точный адрес создателя (owner/deployer) коллекции подарков Telegram!
-                if col_addrs:
-                    first_col = list(col_addrs)[0]
-                    await asyncio.sleep(delay)
-                    r_col_info = await client.get(f"{TON_API}nfts/collections/{first_col}")
-                    if r_col_info.status_code == 200:
-                        deployer_addr = r_col_info.json().get("owner", {}).get("address", "")
+                col_floors = {}
+                by_exact_gift = {}
 
-                # 3. Забираем ВСЕ созданные им коллекции подарков (абсолютно все существующие в Telegram!)
-                if deployer_addr:
-                    print(f"[INFO] Найден мастер-контракт подарков Telegram: {deployer_addr}", flush=True)
-                    before_lt = None
-                    for _ in range(6):
-                        await asyncio.sleep(delay)
-                        ev_url = f"{TON_API}accounts/{deployer_addr}/events?limit=100"
-                        if before_lt:
-                            ev_url += f"&before_lt={before_lt}"
-                        r_ev = await client.get(ev_url)
-                        if r_ev.status_code != 200:
-                            break
-                        ev_json = r_ev.json()
-                        events = ev_json.get("events", [])
-                        if not events:
-                            break
-                        before_lt = ev_json.get("next_from")
+                for it in all_raw:
+                    cname = it["name"]
+                    if cname not in col_floors or it["price"] < col_floors[cname]:
+                        col_floors[cname] = it["price"]
+                    by_exact_gift.setdefault(it["key"], []).append({
+                        "m": it["market"],
+                        "p": it["price"],
+                        "url": it["url"]
+                    })
 
-                        for ev in events:
-                            for act in ev.get("actions", []):
-                                deploy_addr = act.get("ContractDeploy", {}).get("address")
-                                if deploy_addr:
-                                    col_addrs.add(deploy_addr)
+                final_list = []
+                for it in all_raw:
+                    fl = col_floors.get(it["name"], it["price"])
+                    offers = sorted(by_exact_gift.get(it["key"], []), key=lambda x: x["p"])
+                    if not offers:
+                        offers = [{"m": it["market"], "p": it["price"], "url": it["url"]}]
 
-                print(f"[INFO] Всего найдено {len(col_addrs)} официальных коллекций подарков Telegram!", flush=True)
+                    best_sell_price = max(fl, offers[-1]["p"])
+                    best_sell_market = offers[-1]["m"] if offers[-1]["p"] > it["price"] else "Getgems / Floor"
+                    profit = round(best_sell_price - it["price"], 2)
 
-                # 4. Выгружаем лоты из КАЖДОЙ коллекции подарков
-                for idx_c, c_addr in enumerate(list(col_addrs)):
-                    await asyncio.sleep(delay)
-                    try:
-                        r_items = await client.get(f"{TON_API}nfts/collections/{c_addr}/items?limit=40")
-                        if r_items.status_code == 200:
-                            for nft in r_items.json().get("nft_items", []):
-                                if nft.get("address") not in seen_nfts and is_telegram_gift(nft):
-                                    seen_nfts.add(nft.get("address"))
-                                    raw_nfts.append(nft)
-                    except Exception:
-                        continue
+                    it["floor"] = fl
+                    it["offers"] = offers
+                    it["sellMarket"] = best_sell_market
+                    it["sellPrice"] = best_sell_price
+                    it["profit"] = profit
+                    it["bgGrad"] = "transparent"
+                    final_list.append(it)
 
-                    # Каждые 5 коллекций обновляем витрину, чтобы данные сразу появлялись на сайте
-                    if len(raw_nfts) > 0 and (idx_c + 1) % 5 == 0:
-                        floors = {}
-                        for n in raw_nfts:
-                            rv = (n.get("sale") or {}).get("price", {}).get("value")
-                            if rv and int(rv) > 0:
-                                p = round(int(rv) / 1e9, 2)
-                                cn = (n.get("metadata", {}).get("name") or "").split("#")[0].strip()
-                                if cn and (cn not in floors or p < floors[cn]):
-                                    floors[cn] = p
-                        cards = [c for idx, n in enumerate(raw_nfts) if (c := build_gift_card(n, idx, floors))]
-                        if cards:
-                            random.shuffle(cards)
-                            GIFTS_CACHE = cards
-
-                floors = {}
-                for n in raw_nfts:
-                    rv = (n.get("sale") or {}).get("price", {}).get("value")
-                    if rv and int(rv) > 0:
-                        p = round(int(rv) / 1e9, 2)
-                        cn = (n.get("metadata", {}).get("name") or "").split("#")[0].strip()
-                        if cn and (cn not in floors or p < floors[cn]):
-                            floors[cn] = p
-
-                final_cards = [c for idx, n in enumerate(raw_nfts) if (c := build_gift_card(n, idx, floors))]
-                if final_cards:
-                    random.shuffle(final_cards)
-                    GIFTS_CACHE = final_cards
-                    print(f"[LIVE] УСПЕХ! Загружено {len(GIFTS_CACHE)} подарков из {len(col_addrs)} коллекций!", flush=True)
+                if final_list:
+                    random.shuffle(final_list)
+                    GIFTS_CACHE = final_list
 
             except Exception as e:
-                print(f"[ERROR] {e}", flush=True)
+                print(f"[MAIN LOOP ERR] {e}", flush=True)
 
-            await asyncio.sleep(60)
+            await asyncio.sleep(20)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    task = asyncio.create_task(parse_all_gifts_forever())
+    task = asyncio.create_task(parse_all_markets_forever())
     yield
     task.cancel()
 
@@ -208,7 +240,7 @@ app.add_middleware(
 async def status():
     return {
         "status": "online",
-        "has_key": bool(TONAPI_KEY),
+        "tg_session_active": bool(TG_SESSION),
         "gifts_count": len(GIFTS_CACHE)
     }
 
