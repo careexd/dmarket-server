@@ -11,7 +11,8 @@ import httpx
 from curl_cffi.requests import AsyncSession
 from telethon import TelegramClient
 from telethon.sessions import StringSession
-from telethon.tl.functions.messages import RequestWebViewRequest
+from telethon.tl.functions.messages import GetBotAppRequest, RequestAppWebViewRequest
+from telethon.tl.types import InputBotAppShortName
 
 TON_API = "https" + "://" + "tonapi" + ".io/v2/"
 GG_NFT = "https" + "://" + "getgems" + ".io/nft/"
@@ -19,7 +20,8 @@ TONAPI_KEY = os.getenv("TONAPI_KEY", "").strip()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@diankose").strip()
 CHANNEL_URL = "https" + "://" + "t.me/diankose"
-WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
+DEFAULT_APP = "https" + "://" + "snazzy-mandazi-ae2c9e.netlify" + ".app"
+WEBAPP_URL = os.getenv("WEBAPP_URL", DEFAULT_APP).strip() or DEFAULT_APP
 
 TG_API_ID = int(os.getenv("TG_API_ID", "0").strip() or 0)
 TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
@@ -125,11 +127,12 @@ def build_tonapi_card(nft, idx, floors):
         "profit": profit,
         "offers": [{"m": market_name, "p": price, "url": url}]
     }
-async def get_webapp_init_data(bot_username: str, app_url: str) -> str:
+
+async def open_telegram_miniapp(bot_username: str, short_name: str):
     global tg_user_client
     if not TG_API_ID or not TG_API_HASH or not TG_SESSION:
-        print("[TELETHON] Не заданы TG_API_ID / TG_API_HASH / TG_SESSION", flush=True)
-        return ""
+        print("[TELETHON] Не заданы ключи аккаунта!", flush=True)
+        return "", ""
     try:
         if tg_user_client is None:
             tg_user_client = TelegramClient(StringSession(TG_SESSION), TG_API_ID, TG_API_HASH)
@@ -137,37 +140,43 @@ async def get_webapp_init_data(bot_username: str, app_url: str) -> str:
             await tg_user_client.connect()
         if not await tg_user_client.is_user_authorized():
             print("[TELETHON] Сессия не авторизована!", flush=True)
-            return ""
-        peer = await tg_user_client.get_input_entity(bot_username)
-        res = await tg_user_client(RequestWebViewRequest(
-            peer=peer,
-            bot=peer,
-            platform="android",
-            url=app_url
-        ))
-        frag = urllib.parse.urlparse(res.url).fragment
-        qs = urllib.parse.parse_qs(frag)
-        return qs.get("tgWebAppData", [""])[0]
-    except Exception as e:
-        print(f"[TELETHON_ERR] {bot_username}: {e}", flush=True)
-        return ""
+            return "", ""
 
+        bot_peer = await tg_user_client.get_input_entity(bot_username)
+        app_res = await tg_user_client(GetBotAppRequest(
+            app=InputBotAppShortName(bot_id=bot_peer, short_name=short_name),
+            hash=0
+        ))
+        wv = await tg_user_client(RequestAppWebViewRequest(
+            peer=bot_peer,
+            app=app_res.app,
+            platform="android"
+        ))
+        parsed = urllib.parse.urlparse(wv.url)
+        base_origin = f"{parsed.scheme}://{parsed.netloc}"
+        qs = urllib.parse.parse_qs(parsed.fragment)
+        init_data = qs.get("tgWebAppData", [""])[0]
+        print(f"[MINIAPP_OPEN] @{bot_username}/{short_name} -> {base_origin} (auth={bool(init_data)})", flush=True)
+        return base_origin, init_data
+    except Exception as e:
+        print(f"[MINIAPP_ERR] @{bot_username}/{short_name}: {e}", flush=True)
+        return "", ""
 async def fetch_portals_real() -> list:
     cards = []
-    app_url = "https" + "://" + "portals-market" + ".com/"
-    init_data = await get_webapp_init_data("portals", app_url)
-    if not init_data:
+    base_origin, init_data = await open_telegram_miniapp("portals", "market")
+    if not base_origin or not init_data:
         return cards
+
     headers = {
         "Authorization": f"tma {init_data}",
         "Accept": "application/json",
-        "Origin": "https" + "://" + "portals-market" + ".com",
-        "Referer": app_url
+        "Origin": base_origin,
+        "Referer": base_origin + "/"
     }
-    api_url = "https" + "://" + "portals-market" + ".com/api/nfts/search"
+    api_url = f"{base_origin}/api/nfts/search"
     try:
         async with AsyncSession(impersonate="chrome124", timeout=20.0) as session:
-            for offset in range(0, 2500, 100):
+            for offset in range(0, 2600, 100):
                 r = await session.get(
                     api_url,
                     params={"offset": offset, "limit": 100, "status": "listed", "sort_by": "price_asc"},
@@ -221,35 +230,54 @@ async def fetch_portals_real() -> list:
                         "profit": round(sell_price - price, 2),
                         "offers": [{"m": "Portals", "p": price, "url": url}]
                     })
-                await asyncio.sleep(0.25)
-        print(f"[PORTALS] Загружено реальных лотов: {len(cards)}", flush=True)
+                await asyncio.sleep(0.2)
+        print(f"[PORTALS] Выкачано реальных лотов: {len(cards)}", flush=True)
     except Exception as e:
         print(f"[PORTALS_ERR] {e}", flush=True)
     return cards
+
 async def fetch_mrkt_real() -> list:
     cards = []
-    app_url = "https" + "://" + "cdn.tgmrkt" + ".io/"
-    init_data = await get_webapp_init_data("mrkt", app_url)
-    if not init_data:
+    base_origin, init_data = await open_telegram_miniapp("mrkt", "app")
+    if not base_origin or not init_data:
         return cards
+
     headers = {
         "Authorization": f"tma {init_data}",
         "Accept": "application/json",
         "Content-Type": "application/json",
-        "Origin": "https" + "://" + "cdn.tgmrkt" + ".io",
-        "Referer": app_url
+        "Origin": base_origin,
+        "Referer": base_origin + "/"
     }
-    api_url = "https" + "://" + "api.tgmrkt" + ".io/api/v1/gifts/saling"
+    api_host = base_origin.replace("://cdn.", "://api.").replace("://app.", "://api.")
+    endpoints = [
+        ("POST", f"{api_host}/api/v1/gifts/saling"),
+        ("POST", f"{base_origin}/api/v1/gifts/saling"),
+        ("GET", f"{api_host}/api/v1/gifts")
+    ]
     try:
         async with AsyncSession(impersonate="chrome124", timeout=20.0) as session:
-            for offset in range(0, 2500, 150):
-                r = await session.post(
-                    api_url,
-                    json={"count": 150, "offset": offset, "ordering": "Price", "lowToHigh": True},
-                    headers=headers
-                )
+            working_method, working_url = None, None
+            for m, u in endpoints:
+                if m == "POST":
+                    test_r = await session.post(u, json={"count": 50, "offset": 0, "ordering": "Price", "lowToHigh": True}, headers=headers)
+                else:
+                    test_r = await session.get(u, params={"count": 50, "offset": 0}, headers=headers)
+                if test_r.status_code == 200:
+                    working_method, working_url = m, u
+                    break
+                else:
+                    print(f"[MRKT_PROBE] {u} -> {test_r.status_code}", flush=True)
+
+            if not working_url:
+                return cards
+
+            for offset in range(0, 2600, 150):
+                if working_method == "POST":
+                    r = await session.post(working_url, json={"count": 150, "offset": offset, "ordering": "Price", "lowToHigh": True}, headers=headers)
+                else:
+                    r = await session.get(working_url, params={"count": 150, "offset": offset}, headers=headers)
                 if r.status_code != 200:
-                    print(f"[MRKT_HTTP] {r.status_code}: {r.text[:120]}", flush=True)
                     break
                 data = r.json()
                 items = data.get("gifts") or data.get("items") or (data if isinstance(data, list) else [])
@@ -293,12 +321,11 @@ async def fetch_mrkt_real() -> list:
                         "profit": round(sell_price - price, 2),
                         "offers": [{"m": "MRKT", "p": price, "url": url}]
                     })
-                await asyncio.sleep(0.25)
-        print(f"[MRKT] Загружено реальных лотов: {len(cards)}", flush=True)
+                await asyncio.sleep(0.2)
+        print(f"[MRKT] Выкачано реальных лотов: {len(cards)}", flush=True)
     except Exception as e:
         print(f"[MRKT_ERR] {e}", flush=True)
     return cards
-
 async def check_user_subscribed(client: httpx.AsyncClient, user_id: int) -> bool:
     if not BOT_TOKEN or not CHANNEL_ID:
         return True
@@ -312,7 +339,8 @@ async def check_user_subscribed(client: httpx.AsyncClient, user_id: int) -> bool
     except Exception as e:
         print(f"[SUB_ERR] {e}", flush=True)
     return False
-async def send_bot_welcome_or_sub(client: httpx.AsyncClient, chat_id: int, user_id: int, webapp_url: str):
+
+async def send_bot_welcome_or_sub(client: httpx.AsyncClient, chat_id: int, user_id: int):
     base_tg = "https" + "://" + "api.telegram.org/bot" + BOT_TOKEN
     is_sub = await check_user_subscribed(client, user_id)
     if not is_sub:
@@ -342,11 +370,11 @@ async def send_bot_welcome_or_sub(client: httpx.AsyncClient, chat_id: int, user_
             "🔔 **Снайпер** — мгновенные уведомления в ЛС при появлении нужной цены\n\n"
             "Нажмите кнопку ниже, чтобы открыть маркет:"
         )
-        if webapp_url:
-            btn = {"text": "🟢 DMarket", "web_app": {"url": webapp_url}}
-        else:
-            btn = {"text": "🟢 DMarket", "url": "https" + "://" + "t.me/DMarketRubot"}
-        kb = {"inline_keyboard": [[btn]]}
+        kb = {
+            "inline_keyboard": [
+                [{"text": "🟢 DMarket", "web_app": {"url": WEBAPP_URL}}]
+            ]
+        }
         await client.post(f"{base_tg}/sendMessage", json={
             "chat_id": chat_id,
             "text": text,
@@ -360,14 +388,6 @@ async def bot_polling_loop():
     base_tg = "https" + "://" + "api.telegram.org/bot" + BOT_TOKEN
     offset = 0
     async with httpx.AsyncClient(timeout=25.0) as client:
-        app_url = WEBAPP_URL
-        if not app_url:
-            try:
-                r_m = await client.get(f"{base_tg}/getChatMenuButton")
-                app_url = r_m.json().get("result", {}).get("web_app", {}).get("url", "")
-            except Exception:
-                pass
-
         while True:
             try:
                 r = await client.get(f"{base_tg}/getUpdates", params={"offset": offset, "timeout": 15})
@@ -380,7 +400,7 @@ async def bot_polling_loop():
                             chat_id = msg["chat"]["id"]
                             uid = msg["from"]["id"]
                             if txt.startswith("/start"):
-                                await send_bot_welcome_or_sub(client, chat_id, uid, app_url)
+                                await send_bot_welcome_or_sub(client, chat_id, uid)
                         elif "callback_query" in upd:
                             cb = upd["callback_query"]
                             cb_id = cb["id"]
@@ -394,7 +414,7 @@ async def bot_polling_loop():
                                     "show_alert": not is_sub
                                 })
                                 if is_sub:
-                                    await send_bot_welcome_or_sub(client, chat_id, uid, app_url)
+                                    await send_bot_welcome_or_sub(client, chat_id, uid)
             except Exception:
                 await asyncio.sleep(3)
 
