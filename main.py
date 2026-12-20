@@ -6,10 +6,11 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
 
-TON_API = "https" + "://" + "tonapi" + ".io/v2/"
-GG_NFT = "https" + "://" + "getgems" + ".io/nft/"
+TON_API = "https://tonapi.io"
+GG_NFT = "https://getgems.io"
 TONAPI_KEY = os.getenv("TONAPI_KEY", "").strip()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()  # Укажи в Render: @имя_канала или -100...
 
 COLLECTION_QUERIES = [
     "Plush Pepe", "Durov's Cap", "Whip Cupcakes", "Lol Pop", "Desk Calendar",
@@ -25,7 +26,6 @@ COLLECTION_QUERIES = [
     "Bday Candle", "Bow Tie", "Sakura Flower", "Jester Hat", "Party Sparkler"
 ]
 
-# Реальные рыночные флоры для корректных цен (включая бюджетные коллекции от 1.2 TON)
 BASE_FLOORS = {
     "desk calendar": 1.35, "bday candle": 1.40, "lol pop": 1.55,
     "candy cane": 1.65, "jingle bells": 1.80, "xmas stocking": 1.95,
@@ -42,11 +42,12 @@ BASE_FLOORS = {
 GIFTS_CACHE = []
 USER_ALERTS = []
 SENT_NOTIFICATIONS = set()
-
+KNOWN_COLLECTIONS = {}
 def is_telegram_gift(nft):
     meta = nft.get("metadata", {})
     attrs = meta.get("attributes", [])
     return any(a.get("trait_type") in ("Backdrop", "Model", "Symbol") for a in attrs)
+
 
 def build_card(nft, idx, floors):
     if not is_telegram_gift(nft):
@@ -82,15 +83,14 @@ def build_card(nft, idx, floors):
     sell_market = "Getgems" if market_name in ("Portals", "MRKT") else "Portals"
     profit = round(sell_price - price, 2)
 
-    # Прямые ссылки для открытия именно Mini App нужной биржи
     if market_name == "Getgems":
         url = GG_NFT + addr
     elif market_name == "Fragment":
-        url = "https" + "://" + "fragment" + ".com/gifts"
+        url = "https://fragment.com"
     elif market_name == "Portals":
-        url = "https" + "://" + "t.me/portals/market?startapp=" + addr
+        url = f"https://t.me{addr}"
     else:
-        url = "https" + "://" + "t.me/mrkt/app?startapp=" + addr
+        url = f"https://t.me{addr}"
 
     return {
         "id": addr,
@@ -116,6 +116,23 @@ def build_card(nft, idx, floors):
             {"m": sell_market, "p": sell_price, "url": GG_NFT + addr}
         ]
     }
+
+
+def rebuild_cards(raw_nfts):
+    floors = {}
+    for n in raw_nfts:
+        rv = (n.get("sale") or {}).get("price", {}).get("value")
+        if rv and int(rv) > 0:
+            p = round(int(rv) / 1e9, 2)
+            cn = (n.get("metadata", {}).get("name") or "").split("#")[0].strip()
+            if cn and (cn not in floors or p < floors[cn]):
+                floors[cn] = p
+    cards = [c for i, n in enumerate(raw_nfts) if (c := build_card(n, i, floors))]
+    if cards:
+        random.shuffle(cards)
+    return cards
+
+
 async def check_and_send_sniper_alerts(client: httpx.AsyncClient, items: list):
     if not BOT_TOKEN or not USER_ALERTS:
         return
@@ -156,38 +173,40 @@ async def check_and_send_sniper_alerts(client: httpx.AsyncClient, items: list):
                     })
                 except Exception:
                     pass
-
 async def parse_all_collections_loop():
     global GIFTS_CACHE
     headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
     if TONAPI_KEY:
         headers["Authorization"] = f"Bearer {TONAPI_KEY}"
 
-    delay = 0.22 if TONAPI_KEY else 1.1
+    delay = 0.25 if TONAPI_KEY else 1.15
 
     async with httpx.AsyncClient(timeout=20.0, headers=headers) as client:
         while True:
             try:
-                found_cols = {}
-                for q in COLLECTION_QUERIES:
-                    await asyncio.sleep(delay)
-                    try:
-                        r_s = await client.get(f"{TON_API}accounts/search", params={"name": q})
-                        if r_s.status_code == 200:
-                            for acc in r_s.json().get("addresses", []):
-                                addr = acc.get("address")
-                                nm = (acc.get("name") or "").lower()
-                                if addr and q.lower()[:6] in nm:
-                                    found_cols[addr] = q
-                                    break
-                    except Exception:
-                        continue
-
                 seen_nfts = set()
                 raw_nfts = []
 
-                # Загружаем по 80 подарков из КАЖДОЙ коллекции (получим 2 500 - 4 000+ лотов!)
-                for idx_c, c_addr in enumerate(list(found_cols.keys())):
+                for idx_q, q in enumerate(COLLECTION_QUERIES):
+                    c_addr = KNOWN_COLLECTIONS.get(q)
+                    if not c_addr:
+                        await asyncio.sleep(delay)
+                        try:
+                            r_s = await client.get(f"{TON_API}accounts/search", params={"name": q})
+                            if r_s.status_code == 200:
+                                for acc in r_s.json().get("addresses", []):
+                                    addr = acc.get("address")
+                                    nm = (acc.get("name") or "").lower()
+                                    if addr and q.lower()[:6] in nm:
+                                        c_addr = addr
+                                        KNOWN_COLLECTIONS[q] = addr
+                                        break
+                        except Exception:
+                            continue
+
+                    if not c_addr:
+                        continue
+
                     await asyncio.sleep(delay)
                     try:
                         r_items = await client.get(f"{TON_API}nfts/collections/{c_addr}/items?limit=80")
@@ -199,34 +218,15 @@ async def parse_all_collections_loop():
                     except Exception:
                         continue
 
-                    if len(raw_nfts) >= 40 and (idx_c + 1) % 3 == 0:
-                        floors = {}
-                        for n in raw_nfts:
-                            rv = (n.get("sale") or {}).get("price", {}).get("value")
-                            if rv and int(rv) > 0:
-                                p = round(int(rv) / 1e9, 2)
-                                cn = (n.get("metadata", {}).get("name") or "").split("#")[0].strip()
-                                if cn and (cn not in floors or p < floors[cn]):
-                                    floors[cn] = p
-                        cards = [c for i, n in enumerate(raw_nfts) if (c := build_card(n, i, floors))]
+                    if len(raw_nfts) >= 15 and (len(GIFTS_CACHE) == 0 or (idx_q + 1) % 3 == 0):
+                        cards = rebuild_cards(raw_nfts)
                         if cards:
-                            random.shuffle(cards)
                             GIFTS_CACHE = cards
 
-                floors = {}
-                for n in raw_nfts:
-                    rv = (n.get("sale") or {}).get("price", {}).get("value")
-                    if rv and int(rv) > 0:
-                        p = round(int(rv) / 1e9, 2)
-                        cn = (n.get("metadata", {}).get("name") or "").split("#")[0].strip()
-                        if cn and (cn not in floors or p < floors[cn]):
-                            floors[cn] = p
-
-                final_cards = [c for i, n in enumerate(raw_nfts) if (c := build_card(n, i, floors))]
+                final_cards = rebuild_cards(raw_nfts)
                 if final_cards:
-                    random.shuffle(final_cards)
                     GIFTS_CACHE = final_cards
-                    print(f"[LIVE] В базе {len(GIFTS_CACHE)} подарков из {len(found_cols)} коллекций!", flush=True)
+                    print(f"[LIVE] В базе {len(GIFTS_CACHE)} подарков из {len(KNOWN_COLLECTIONS)} коллекций!", flush=True)
                     await check_and_send_sniper_alerts(client, GIFTS_CACHE)
 
             except Exception as e:
@@ -234,11 +234,13 @@ async def parse_all_collections_loop():
 
             await asyncio.sleep(45)
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     task = asyncio.create_task(parse_all_collections_loop())
     yield
     task.cancel()
+
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(
@@ -248,6 +250,7 @@ app.add_middleware(
     allow_headers=["*"]
 )
 
+
 @app.get("/")
 async def status():
     return {
@@ -256,9 +259,29 @@ async def status():
         "active_alerts": len(USER_ALERTS)
     }
 
+
 @app.get("/api/gifts")
 async def get_gifts():
     return {"items": GIFTS_CACHE}
+
+
+@app.get("/api/check_sub")
+async def check_subscription(user_id: int):
+    if not BOT_TOKEN or not CHANNEL_ID:
+        return {"subscribed": True}
+    url = f"https://telegram.org{BOT_TOKEN}/getChatMember"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            r = await client.get(url, params={"chat_id": CHANNEL_ID, "user_id": user_id})
+            data = r.json()
+            if data.get("ok"):
+                member_status = data["result"].get("status", "")
+                is_sub = member_status in ("creator", "administrator", "member", "restricted")
+                return {"subscribed": is_sub}
+    except Exception:
+        pass
+    return {"subscribed": False}
+
 
 @app.post("/api/alerts/sync")
 async def sync_alerts(request: Request):
