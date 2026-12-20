@@ -2,3 +2,4 @@ fastapi
 uvicorn
 httpx
 telethon
+curl_cffi
