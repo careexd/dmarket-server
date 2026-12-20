@@ -170,14 +170,29 @@ async def check_and_send_sniper_alerts(client: httpx.AsyncClient, items: list):
                     })
                 except Exception as e:
                     print(f"[SNIPER_ERR] {e}", flush=True)
+async def safe_get(client: httpx.AsyncClient, url: str, params: dict = None, delay: float = 1.25):
+    for attempt in range(3):
+        await asyncio.sleep(delay)
+        try:
+            r = await client.get(url, params=params)
+            if r.status_code == 200:
+                return r
+            if r.status_code == 429:
+                await asyncio.sleep(2.5 * (attempt + 1))
+                continue
+            return r
+        except Exception:
+            await asyncio.sleep(1.5)
+    return None
+
 async def parse_all_collections_loop():
     global GIFTS_CACHE
     headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
     if TONAPI_KEY:
         headers["Authorization"] = f"Bearer {TONAPI_KEY}"
 
-    delay = 0.25 if TONAPI_KEY else 1.15
-    print(f"[INIT] Старт парсера. TONAPI_KEY задан: {bool(TONAPI_KEY)}, URL: {TON_API}", flush=True)
+    delay = 1.25
+    print(f"[INIT] Старт парсера с безопасной задержкой {delay}с. Ключ: {bool(TONAPI_KEY)}", flush=True)
 
     async with httpx.AsyncClient(timeout=20.0, headers=headers) as client:
         while True:
@@ -188,41 +203,28 @@ async def parse_all_collections_loop():
                 for idx_q, q in enumerate(COLLECTION_QUERIES):
                     c_addr = KNOWN_COLLECTIONS.get(q)
                     if not c_addr:
-                        await asyncio.sleep(delay)
-                        try:
-                            r_s = await client.get(f"{TON_API}accounts/search", params={"name": q})
-                            if r_s.status_code == 200:
-                                for acc in r_s.json().get("addresses", []):
-                                    addr = acc.get("address")
-                                    nm = (acc.get("name") or "").lower()
-                                    if addr and q.lower()[:6] in nm:
-                                        c_addr = addr
-                                        KNOWN_COLLECTIONS[q] = addr
-                                        break
-                            else:
-                                print(f"[SEARCH_WARN] {q}: HTTP {r_s.status_code} - {r_s.text[:120]}", flush=True)
-                        except Exception as e:
-                            print(f"[SEARCH_ERR] {q}: {e}", flush=True)
-                            continue
+                        r_s = await safe_get(client, f"{TON_API}accounts/search", params={"name": q}, delay=delay)
+                        if r_s and r_s.status_code == 200:
+                            for acc in r_s.json().get("addresses", []):
+                                addr = acc.get("address")
+                                nm = (acc.get("name") or "").lower()
+                                if addr and q.lower()[:6] in nm:
+                                    c_addr = addr
+                                    KNOWN_COLLECTIONS[q] = addr
+                                    break
 
                     if not c_addr:
                         continue
 
-                    await asyncio.sleep(delay)
-                    try:
-                        r_items = await client.get(f"{TON_API}nfts/collections/{c_addr}/items?limit=80")
-                        if r_items.status_code == 200:
-                            for nft in r_items.json().get("nft_items", []):
-                                if nft.get("address") not in seen_nfts and is_telegram_gift(nft):
-                                    seen_nfts.add(nft.get("address"))
-                                    raw_nfts.append(nft)
-                        else:
-                            print(f"[ITEMS_WARN] {q}: HTTP {r_items.status_code}", flush=True)
-                    except Exception as e:
-                        print(f"[ITEMS_ERR] {q}: {e}", flush=True)
-                        continue
+                    r_items = await safe_get(client, f"{TON_API}nfts/collections/{c_addr}/items", params={"limit": 80}, delay=delay)
+                    if r_items and r_items.status_code == 200:
+                        for nft in r_items.json().get("nft_items", []):
+                            if nft.get("address") not in seen_nfts and is_telegram_gift(nft):
+                                seen_nfts.add(nft.get("address"))
+                                raw_nfts.append(nft)
 
-                    if len(raw_nfts) >= 15 and (len(GIFTS_CACHE) == 0 or (idx_q + 1) % 3 == 0):
+                    # Сразу отдаём первые карточки в интерфейс, не дожидаясь конца всего круга!
+                    if len(raw_nfts) >= 10 and (len(GIFTS_CACHE) < 100 or (idx_q + 1) % 2 == 0):
                         cards = rebuild_cards(raw_nfts)
                         if cards:
                             GIFTS_CACHE = cards
@@ -232,13 +234,11 @@ async def parse_all_collections_loop():
                     GIFTS_CACHE = final_cards
                     print(f"[LIVE] В базе {len(GIFTS_CACHE)} подарков из {len(KNOWN_COLLECTIONS)} коллекций!", flush=True)
                     await check_and_send_sniper_alerts(client, GIFTS_CACHE)
-                else:
-                    print("[WARN] Цикл завершён, но подарков 0!", flush=True)
 
             except Exception as e:
                 print(f"[LOOP_ERROR] {e}", flush=True)
 
-            await asyncio.sleep(45)
+            await asyncio.sleep(60)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -261,24 +261,6 @@ async def status():
         "gifts_count": len(GIFTS_CACHE),
         "active_alerts": len(USER_ALERTS)
     }
-
-@app.get("/api/debug")
-async def debug_tonapi():
-    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
-    if TONAPI_KEY:
-        headers["Authorization"] = f"Bearer {TONAPI_KEY}"
-    test_url = f"{TON_API}accounts/search"
-    try:
-        async with httpx.AsyncClient(timeout=10.0, headers=headers) as client:
-            r = await client.get(test_url, params={"name": "Plush Pepe"})
-            return {
-                "url": test_url,
-                "has_key": bool(TONAPI_KEY),
-                "status_code": r.status_code,
-                "response_preview": r.text[:300]
-            }
-    except Exception as e:
-        return {"error": str(e), "url": test_url}
 
 @app.get("/api/gifts")
 async def get_gifts():
