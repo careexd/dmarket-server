@@ -11,8 +11,7 @@ import httpx
 from curl_cffi.requests import AsyncSession
 from telethon import TelegramClient
 from telethon.sessions import StringSession
-from telethon.tl.functions.messages import GetBotAppRequest, RequestAppWebViewRequest
-from telethon.tl.types import InputBotAppShortName
+from telethon.tl.functions.messages import RequestWebViewRequest
 
 TON_API = "https" + "://" + "tonapi" + ".io/v2/"
 GG_NFT = "https" + "://" + "getgems" + ".io/nft/"
@@ -128,11 +127,11 @@ def build_tonapi_card(nft, idx, floors):
         "offers": [{"m": market_name, "p": price, "url": url}]
     }
 
-async def open_telegram_miniapp(bot_username: str, short_name: str):
+async def open_telegram_miniapp(bot_username: str, app_url: str) -> str:
     global tg_user_client
     if not TG_API_ID or not TG_API_HASH or not TG_SESSION:
         print("[TELETHON] Не заданы ключи аккаунта!", flush=True)
-        return "", ""
+        return ""
     try:
         if tg_user_client is None:
             tg_user_client = TelegramClient(StringSession(TG_SESSION), TG_API_ID, TG_API_HASH)
@@ -140,31 +139,27 @@ async def open_telegram_miniapp(bot_username: str, short_name: str):
             await tg_user_client.connect()
         if not await tg_user_client.is_user_authorized():
             print("[TELETHON] Сессия не авторизована!", flush=True)
-            return "", ""
+            return ""
 
         bot_peer = await tg_user_client.get_input_entity(bot_username)
-        app_res = await tg_user_client(GetBotAppRequest(
-            app=InputBotAppShortName(bot_id=bot_peer, short_name=short_name),
-            hash=0
-        ))
-        wv = await tg_user_client(RequestAppWebViewRequest(
+        wv = await tg_user_client(RequestWebViewRequest(
             peer=bot_peer,
-            app=app_res.app,
-            platform="android"
+            bot=bot_peer,
+            platform="android",
+            url=app_url
         ))
-        parsed = urllib.parse.urlparse(wv.url)
-        base_origin = f"{parsed.scheme}://{parsed.netloc}"
-        qs = urllib.parse.parse_qs(parsed.fragment)
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(wv.url).fragment)
         init_data = qs.get("tgWebAppData", [""])[0]
-        print(f"[MINIAPP_OPEN] @{bot_username}/{short_name} -> {base_origin} (auth={bool(init_data)})", flush=True)
-        return base_origin, init_data
+        print(f"[MINIAPP_OK] @{bot_username} -> auth={bool(init_data)}", flush=True)
+        return init_data
     except Exception as e:
-        print(f"[MINIAPP_ERR] @{bot_username}/{short_name}: {e}", flush=True)
-        return "", ""
+        print(f"[MINIAPP_ERR] @{bot_username}: {e}", flush=True)
+        return ""
 async def fetch_portals_real() -> list:
     cards = []
-    base_origin, init_data = await open_telegram_miniapp("portals", "market")
-    if not base_origin or not init_data:
+    base_origin = "https" + "://" + "portal-market" + ".com"
+    init_data = await open_telegram_miniapp("portals", base_origin + "/")
+    if not init_data:
         return cards
 
     headers = {
@@ -238,21 +233,22 @@ async def fetch_portals_real() -> list:
 
 async def fetch_mrkt_real() -> list:
     cards = []
-    base_origin, init_data = await open_telegram_miniapp("mrkt", "app")
-    if not base_origin or not init_data:
+    app_origin = "https" + "://" + "cdn.tgmrkt" + ".io"
+    api_host = "https" + "://" + "api.tgmrkt" + ".io"
+    init_data = await open_telegram_miniapp("mrkt", app_origin + "/")
+    if not init_data:
         return cards
 
     headers = {
         "Authorization": f"tma {init_data}",
         "Accept": "application/json",
         "Content-Type": "application/json",
-        "Origin": base_origin,
-        "Referer": base_origin + "/"
+        "Origin": app_origin,
+        "Referer": app_origin + "/"
     }
-    api_host = base_origin.replace("://cdn.", "://api.").replace("://app.", "://api.")
     endpoints = [
         ("POST", f"{api_host}/api/v1/gifts/saling"),
-        ("POST", f"{base_origin}/api/v1/gifts/saling"),
+        ("POST", f"{api_host}/api/v1/gifts/selling"),
         ("GET", f"{api_host}/api/v1/gifts")
     ]
     try:
