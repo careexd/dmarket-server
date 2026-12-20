@@ -1,7 +1,7 @@
 import os
 import random
 import asyncio
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,16 +14,10 @@ from telethon.tl.types import InputBotAppShortName
 TG_API_ID = int(os.getenv("TG_API_ID", "0"))
 TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
 TG_SESSION = os.getenv("TG_SESSION", "").strip()
-TONAPI_KEY = os.getenv("TONAPI_KEY", "").strip()
-
-PORTALS_API = "https" + "://" + "portals-market" + ".com/api/"
-MRKT_API = "https" + "://" + "api.tgmrkt" + ".io/api/v1/"
-TON_API = "https" + "://" + "tonapi" + ".io/v2/"
-GG_NFT = "https" + "://" + "getgems" + ".io/nft/"
 
 GIFTS_CACHE = []
 
-async def get_webapp_init_data(tg_client: TelegramClient, bot_username: str, short_name: str):
+async def get_webapp_session(tg_client: TelegramClient, bot_username: str, short_name: str):
     try:
         bot_entity = await tg_client.get_input_entity(bot_username)
         app = InputBotAppShortName(bot_id=bot_entity, short_name=short_name)
@@ -33,28 +27,51 @@ async def get_webapp_init_data(tg_client: TelegramClient, bot_username: str, sho
             platform="android",
             write_allowed=True
         ))
+        parsed = urlparse(res.url)
+        base_origin = f"{parsed.scheme}://{parsed.netloc}"
+        init_data = ""
         if "#tgWebAppData=" in res.url:
             raw_data = res.url.split("#tgWebAppData=")[1].split("&")[0]
-            return unquote(raw_data)
+            init_data = unquote(raw_data)
+        print(f"[TG APP {bot_username}] Origin: {base_origin} | Auth: {bool(init_data)}", flush=True)
+        return base_origin, init_data
     except Exception as e:
-        print(f"[TG AUTH {bot_username}] Ошибка получения сессии: {e}", flush=True)
-    return ""
+        print(f"[TG AUTH {bot_username}] Ошибка: {e}", flush=True)
+    return "", ""
 
-async def fetch_portals_real(client: httpx.AsyncClient, init_data: str):
-    if not init_data:
+async def fetch_portals_real(client: httpx.AsyncClient, base_origin: str, init_data: str):
+    if not init_data or not base_origin:
         return []
     headers = {
         "Authorization": f"tma {init_data}",
         "Accept": "application/json",
-        "User-Agent": "Mozilla/5.0"
+        "Origin": base_origin,
+        "Referer": base_origin + "/",
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"
     }
     items = []
-    for offset in range(0, 500, 100):
+    api_hosts = [
+        base_origin + "/api/",
+        base_origin.replace("://", "://api.") + "/api/"
+    ]
+    working_api = ""
+    for host in api_hosts:
         try:
-            url = f"{PORTALS_API}nfts/search?offset={offset}&limit=100&status=listed&sort=price_asc"
+            r = await client.get(f"{host}nfts/search?offset=0&limit=50&status=listed&sort=price_asc", headers=headers)
+            if r.status_code == 200:
+                working_api = host
+                break
+        except Exception:
+            continue
+
+    if not working_api:
+        return []
+
+    for offset in range(0, 600, 100):
+        try:
+            url = f"{working_api}nfts/search?offset={offset}&limit=100&status=listed&sort=price_asc"
             r = await client.get(url, headers=headers)
             if r.status_code != 200:
-                print(f"[PORTALS] HTTP {r.status_code}", flush=True)
                 break
             data = r.json()
             results = data.get("results") or []
@@ -98,26 +115,31 @@ async def fetch_portals_real(client: httpx.AsyncClient, init_data: str):
             print(f"[PORTALS ERR] {e}", flush=True)
             break
     return items
-
-async def fetch_mrkt_real(client: httpx.AsyncClient, init_data: str):
-    if not init_data:
+async def fetch_mrkt_real(client: httpx.AsyncClient, base_origin: str, init_data: str):
+    if not init_data or not base_origin:
         return []
+    api_base = base_origin.replace("://cdn.", "://api.").replace("://app.", "://api.")
+    if "api." not in api_base:
+        api_base = api_base.replace("://", "://api.")
+    api_base += "/api/v1/"
+
     headers = {
         "Authorization": f"tma {init_data}",
         "Accept": "application/json",
         "Content-Type": "application/json",
+        "Origin": base_origin,
         "User-Agent": "Mozilla/5.0"
     }
     items = []
     try:
-        auth_r = await client.post(f"{MRKT_API}auth", json={"data": init_data}, headers=headers)
+        auth_r = await client.post(f"{api_base}auth", json={"data": init_data}, headers=headers)
         if auth_r.status_code == 200:
             token = auth_r.json().get("token")
             if token:
                 headers["Authorization"] = f"Bearer {token}"
 
         for page in range(1, 5):
-            r = await client.get(f"{MRKT_API}gifts?page={page}&limit=100&sort=price_asc", headers=headers)
+            r = await client.get(f"{api_base}gifts?page={page}&limit=100&sort=price_asc", headers=headers)
             if r.status_code != 200:
                 break
             data = r.json()
@@ -172,11 +194,11 @@ async def parse_all_markets_forever():
             try:
                 all_raw = []
                 if tg_client and await tg_client.is_user_authorized():
-                    pt_init = await get_webapp_init_data(tg_client, "portals", "market")
-                    mr_init = await get_webapp_init_data(tg_client, "mrkt", "app")
+                    pt_origin, pt_init = await get_webapp_session(tg_client, "portals", "market")
+                    mr_origin, mr_init = await get_webapp_session(tg_client, "mrkt", "app")
 
-                    pt_items = await fetch_portals_real(client, pt_init)
-                    mr_items = await fetch_mrkt_real(client, mr_init)
+                    pt_items = await fetch_portals_real(client, pt_origin, pt_init)
+                    mr_items = await fetch_mrkt_real(client, mr_origin, mr_init)
                     all_raw.extend(pt_items)
                     all_raw.extend(mr_items)
                     print(f"[LIVE] Собрано: Portals={len(pt_items)}, MRKT={len(mr_items)}", flush=True)
