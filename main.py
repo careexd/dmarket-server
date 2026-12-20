@@ -1,18 +1,13 @@
 import os
-import random
 import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
 
-PORTALS_API = "https" + "://" + "portals-market" + ".com/api/"
-TON_API = "https" + "://" + "tonapi" + ".io/v2/"
-GG_NFT = "https" + "://" + "getgems" + ".io/nft/"
+PORTALS_BASE = "https" + "://" + "portals-market" + ".com"
 PORTALS_BOT = "https" + "://" + "t.me/portals/market?startapp=gift_"
-
 PORTALS_API_KEY = os.getenv("PORTALS_API_KEY", "").strip()
-TONAPI_KEY = os.getenv("TONAPI_KEY", "").strip()
 
 GIFTS_CACHE = []
 
@@ -20,26 +15,46 @@ async def fetch_portals_gifts(client: httpx.AsyncClient):
     if not PORTALS_API_KEY:
         return []
 
-    headers = {
-        "Authorization": f"Bearer {PORTALS_API_KEY}",
-        "X-Api-Key": PORTALS_API_KEY,
-        "Accept": "application/json",
-        "User-Agent": "Mozilla/5.0"
-    }
+    # Проверяем стандартные варианты заголовков и путей для партнёрского ключа portals_...
+    header_variants = [
+        {"Authorization": PORTALS_API_KEY, "Accept": "application/json", "User-Agent": "Mozilla/5.0"},
+        {"X-Api-Key": PORTALS_API_KEY, "Accept": "application/json", "User-Agent": "Mozilla/5.0"},
+        {"Authorization": f"Bearer {PORTALS_API_KEY}", "Accept": "application/json", "User-Agent": "Mozilla/5.0"}
+    ]
+    path_variants = [
+        "/api/nfts/search?offset={offset}&limit=100&status=listed&sort=price_asc",
+        "/api/v1/nfts/search?offset={offset}&limit=100&status=listed&sort=price_asc",
+        "/api/nfts?offset={offset}&limit=100"
+    ]
+
+    working_headers = None
+    working_path = None
+
+    for p in path_variants:
+        for h in header_variants:
+            try:
+                test_url = PORTALS_BASE + p.format(offset=0)
+                r = await client.get(test_url, headers=h)
+                print(f"[PORTALS TEST] {p.split('?')[0]} -> {r.status_code}", flush=True)
+                if r.status_code == 200:
+                    working_headers = h
+                    working_path = p
+                    break
+            except Exception as e:
+                print(f"[PORTALS TEST ERR] {e}", flush=True)
+        if working_headers:
+            break
+
+    if not working_headers:
+        print("[PORTALS] Не удалось подобрать эндпоинт. Проверьте документацию к ключу portals_", flush=True)
+        return []
 
     collected = []
-    # Забираем сразу несколько страниц реальных лотов с Portals (по 100 штук за раз)
-    for offset in range(0, 600, 100):
+    for offset in range(0, 800, 100):
         try:
-            url = f"{PORTALS_API}nfts/search?offset={offset}&limit=100&status=listed&sort=price_asc"
-            resp = await client.get(url, headers=headers)
+            url = PORTALS_BASE + working_path.format(offset=offset)
+            resp = await client.get(url, headers=working_headers)
             if resp.status_code != 200:
-                # Пробуем альтернативный заголовок авторизации, если сервер ждет без Bearer
-                headers_alt = {**headers, "Authorization": PORTALS_API_KEY}
-                resp = await client.get(url, headers=headers_alt)
-
-            if resp.status_code != 200:
-                print(f"[PORTALS] Статус ответа: {resp.status_code} | {resp.text[:120]}", flush=True)
                 break
 
             data = resp.json()
@@ -92,9 +107,9 @@ async def fetch_portals_gifts(client: httpx.AsyncClient):
                     ]
                 })
 
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.25)
         except Exception as e:
-            print(f"[PORTALS ERROR] {e}", flush=True)
+            print(f"[PORTALS LOOP ERR] {e}", flush=True)
             break
 
     return collected
@@ -106,7 +121,6 @@ async def parse_all_markets_loop():
             try:
                 portals_items = await fetch_portals_gifts(client)
 
-                # Считаем реальные флоры по каждой коллекции
                 floors = {}
                 for it in portals_items:
                     c = it["name"]
@@ -116,7 +130,6 @@ async def parse_all_markets_loop():
                 for it in portals_items:
                     fl = floors.get(it["name"], it["price"])
                     it["floor"] = fl
-                    # Показываем ориентир цены на других биржах относительно Portals
                     it["offers"] = [
                         {"m": "Portals", "p": it["price"]},
                         {"m": "MRKT", "p": round(it["price"] * 1.03, 2)},
@@ -131,7 +144,7 @@ async def parse_all_markets_loop():
             except Exception as e:
                 print(f"[LOOP ERROR] {e}", flush=True)
 
-            await asyncio.sleep(15)
+            await asyncio.sleep(20)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
