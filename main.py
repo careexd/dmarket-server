@@ -1,4 +1,5 @@
 import os
+import re
 import base64
 import struct
 import random
@@ -130,7 +131,6 @@ def build_tonapi_card(nft, idx, floors):
 async def open_telegram_miniapp(bot_username: str, app_url: str) -> str:
     global tg_user_client
     if not TG_API_ID or not TG_API_HASH or not TG_SESSION:
-        print("[TELETHON] Не заданы ключи аккаунта!", flush=True)
         return ""
     try:
         if tg_user_client is None:
@@ -138,9 +138,7 @@ async def open_telegram_miniapp(bot_username: str, app_url: str) -> str:
         if not tg_user_client.is_connected():
             await tg_user_client.connect()
         if not await tg_user_client.is_user_authorized():
-            print("[TELETHON] Сессия не авторизована!", flush=True)
             return ""
-
         bot_peer = await tg_user_client.get_input_entity(bot_username)
         wv = await tg_user_client(RequestWebViewRequest(
             peer=bot_peer,
@@ -149,11 +147,8 @@ async def open_telegram_miniapp(bot_username: str, app_url: str) -> str:
             url=app_url
         ))
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(wv.url).fragment)
-        init_data = qs.get("tgWebAppData", [""])[0]
-        print(f"[MINIAPP_OK] @{bot_username} -> auth={bool(init_data)}", flush=True)
-        return init_data
-    except Exception as e:
-        print(f"[MINIAPP_ERR] @{bot_username}: {e}", flush=True)
+        return qs.get("tgWebAppData", [""])[0]
+    except Exception:
         return ""
 async def fetch_portals_real() -> list:
     cards = []
@@ -164,21 +159,25 @@ async def fetch_portals_real() -> list:
 
     headers = {
         "Authorization": f"tma {init_data}",
-        "Accept": "application/json",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
         "Origin": base_origin,
-        "Referer": base_origin + "/"
+        "Referer": base_origin + "/",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin"
     }
     api_url = f"{base_origin}/api/nfts/search"
     try:
-        async with AsyncSession(impersonate="chrome124", timeout=20.0) as session:
-            for offset in range(0, 2600, 100):
+        async with AsyncSession(impersonate="chrome131", timeout=20.0) as session:
+            for offset in range(0, 2000, 100):
                 r = await session.get(
                     api_url,
                     params={"offset": offset, "limit": 100, "status": "listed", "sort_by": "price_asc"},
                     headers=headers
                 )
                 if r.status_code != 200:
-                    print(f"[PORTALS_HTTP] {r.status_code}: {r.text[:120]}", flush=True)
+                    print(f"[PORTALS_HTTP] {r.status_code}", flush=True)
                     break
                 data = r.json()
                 items = data.get("results") or data.get("items") or (data if isinstance(data, list) else [])
@@ -230,50 +229,86 @@ async def fetch_portals_real() -> list:
     except Exception as e:
         print(f"[PORTALS_ERR] {e}", flush=True)
     return cards
+async def fetch_fragment_real() -> list:
+    cards = []
+    base_url = "https" + "://" + "fragment" + ".com/gifts"
+    try:
+        async with AsyncSession(impersonate="chrome131", timeout=20.0) as session:
+            r = await session.get(base_url, params={"sort": "price_asc", "filter": "sale"})
+            if r.status_code == 200:
+                html = r.text
+                blocks = re.findall(r'href="/gift/([a-z0-9]+)-(\d+)"(.*?)</a>', html, re.S)
+                for slug, num, body in blocks[:400]:
+                    p_m = re.search(r'icon-ton[^>]*>.*?([\d,]+(?:\.\d+)?)', body, re.S)
+                    img_m = re.search(r'<img[^>]+src="([^"]+)"', body)
+                    title_m = re.search(r'tm-grid-item-title[^>]*>([^<]+)<', body)
+                    if not p_m or not img_m:
+                        continue
+                    price = round(float(p_m.group(1).replace(",", "")), 2)
+                    if price <= 0:
+                        continue
+                    name = (title_m.group(1).strip() if title_m else slug.capitalize()).split("#")[0].strip()
+                    url = "https" + "://" + "fragment" + f".com/gift/{slug}-{num}"
+                    cards.append({
+                        "id": f"frag_{slug}_{num}",
+                        "name": name,
+                        "num": num,
+                        "numInt": int(num) if num.isdigit() else 1,
+                        "market": "Fragment",
+                        "price": price,
+                        "floor": price,
+                        "onchain": True,
+                        "model": "Original",
+                        "backdrop": "Fragment",
+                        "symbol": "Star",
+                        "image": img_m.group(1),
+                        "lottie": "",
+                        "bgGrad": "transparent",
+                        "url": url,
+                        "sellMarket": "Getgems",
+                        "sellPrice": round(price * 1.09, 2),
+                        "profit": round(price * 0.09, 2),
+                        "offers": [{"m": "Fragment", "p": price, "url": url}]
+                    })
+        print(f"[FRAGMENT] Выкачано реальных лотов: {len(cards)}", flush=True)
+    except Exception as e:
+        print(f"[FRAGMENT_ERR] {e}", flush=True)
+    return cards
 
 async def fetch_mrkt_real() -> list:
     cards = []
     app_origin = "https" + "://" + "cdn.tgmrkt" + ".io"
-    api_host = "https" + "://" + "api.tgmrkt" + ".io"
+    api_url = "https" + "://" + "api.tgmrkt" + ".io/api/v1/gifts"
     init_data = await open_telegram_miniapp("mrkt", app_origin + "/")
     if not init_data:
         return cards
 
     headers = {
         "Authorization": f"tma {init_data}",
-        "Accept": "application/json",
+        "Accept": "application/json, text/plain, */*",
         "Content-Type": "application/json",
         "Origin": app_origin,
-        "Referer": app_origin + "/"
+        "Referer": app_origin + "/",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-site"
     }
-    endpoints = [
-        ("POST", f"{api_host}/api/v1/gifts/saling"),
-        ("POST", f"{api_host}/api/v1/gifts/selling"),
-        ("GET", f"{api_host}/api/v1/gifts")
-    ]
     try:
-        async with AsyncSession(impersonate="chrome124", timeout=20.0) as session:
-            working_method, working_url = None, None
-            for m, u in endpoints:
-                if m == "POST":
-                    test_r = await session.post(u, json={"count": 50, "offset": 0, "ordering": "Price", "lowToHigh": True}, headers=headers)
-                else:
-                    test_r = await session.get(u, params={"count": 50, "offset": 0}, headers=headers)
-                if test_r.status_code == 200:
-                    working_method, working_url = m, u
-                    break
-                else:
-                    print(f"[MRKT_PROBE] {u} -> {test_r.status_code}", flush=True)
-
-            if not working_url:
-                return cards
-
-            for offset in range(0, 2600, 150):
-                if working_method == "POST":
-                    r = await session.post(working_url, json={"count": 150, "offset": offset, "ordering": "Price", "lowToHigh": True}, headers=headers)
-                else:
-                    r = await session.get(working_url, params={"count": 150, "offset": offset}, headers=headers)
+        async with AsyncSession(impersonate="chrome131", timeout=20.0) as session:
+            for offset in range(0, 2000, 150):
+                payload = {
+                    "count": 150,
+                    "offset": offset,
+                    "ordering": "Price",
+                    "lowToHigh": True,
+                    "collectionNames": [],
+                    "modelNames": [],
+                    "backdropNames": [],
+                    "symbolNames": []
+                }
+                r = await session.post(api_url, json=payload, headers=headers)
                 if r.status_code != 200:
+                    print(f"[MRKT_HTTP] {r.status_code}: {r.text[:140]}", flush=True)
                     break
                 data = r.json()
                 items = data.get("gifts") or data.get("items") or (data if isinstance(data, list) else [])
@@ -321,7 +356,9 @@ async def fetch_mrkt_real() -> list:
         print(f"[MRKT] Выкачано реальных лотов: {len(cards)}", flush=True)
     except Exception as e:
         print(f"[MRKT_ERR] {e}", flush=True)
-    return cards
+
+    frag_cards = await fetch_fragment_real()
+    return cards + frag_cards
 async def check_user_subscribed(client: httpx.AsyncClient, user_id: int) -> bool:
     if not BOT_TOKEN or not CHANNEL_ID:
         return True
@@ -533,7 +570,7 @@ async def parse_all_collections_loop():
                 if merged:
                     random.shuffle(merged)
                     GIFTS_CACHE = merged
-                    print(f"[LIVE] Всего лотов: {len(GIFTS_CACHE)} (Portals: {len(portals_cards)}, MRKT: {len(mrkt_cards)}, Onchain: {len(onchain_cards)})", flush=True)
+                    print(f"[LIVE] Всего реальных лотов: {len(GIFTS_CACHE)} (Portals: {len(portals_cards)}, MRKT/Frag: {len(mrkt_cards)}, Onchain: {len(onchain_cards)})", flush=True)
                     await check_and_send_sniper_alerts(client, GIFTS_CACHE)
 
             except Exception as e:
