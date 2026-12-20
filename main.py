@@ -17,6 +17,7 @@ from telethon.tl.functions.messages import RequestWebViewRequest
 TON_API = "https" + "://" + "tonapi" + ".io/v2/"
 GG_NFT = "https" + "://" + "getgems" + ".io/nft/"
 TONAPI_KEY = os.getenv("TONAPI_KEY", "").strip()
+PORTALS_API_KEY = os.getenv("PORTALS_API_KEY", "portals_SgU9IFC5mKlWmWTAMTSQhndt4rOgYlFNrq9SaNmGveK").strip()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@diankose").strip()
 CHANNEL_URL = "https" + "://" + "t.me/diankose"
@@ -112,7 +113,7 @@ def build_tonapi_card(nft, idx, floors):
 
     fl = floors.get(clean_name, price)
     sell_price = max(fl, round(price * 1.09, 2))
-    sell_market = "MRKT" if market_name == "Getgems" else "Getgems"
+    sell_market = "Portals" if market_name == "Getgems" else "Getgems"
     profit = round(sell_price - price, 2)
 
     if market_name == "Getgems":
@@ -165,6 +166,89 @@ async def open_telegram_miniapp(bot_username: str, app_url: str) -> str:
         return qs.get("tgWebAppData", [""])[0]
     except Exception:
         return ""
+async def fetch_portals_real() -> list:
+    cards = []
+    if not PORTALS_API_KEY:
+        return cards
+
+    base_urls = [
+        "https" + "://" + "api.portal-market" + ".com",
+        "https" + "://" + "portal-market" + ".com/api"
+    ]
+    headers_variants = [
+        {"X-Api-Key": PORTALS_API_KEY, "Accept": "application/json"},
+        {"Authorization": f"Bearer {PORTALS_API_KEY}", "Accept": "application/json"},
+        {"Authorization": PORTALS_API_KEY, "Accept": "application/json"}
+    ]
+
+    try:
+        async with AsyncSession(impersonate="chrome131", timeout=20.0) as session:
+            working_url, working_headers = None, None
+            for b_url in base_urls:
+                for h_var in headers_variants:
+                    try:
+                        test_r = await session.get(f"{b_url}/nfts/search", params={"offset": 0, "limit": 20, "status": "listed"}, headers=h_var)
+                        if test_r.status_code == 200:
+                            working_url, working_headers = f"{b_url}/nfts/search", h_var
+                            break
+                    except Exception:
+                        continue
+                if working_url:
+                    break
+
+            if not working_url:
+                print("[PORTALS] Ключ не подошёл к стандартным роутам, проверяем через httpx...", flush=True)
+                return cards
+
+            for offset in range(0, 2000, 100):
+                r = await session.get(working_url, params={"offset": offset, "limit": 100, "status": "listed"}, headers=working_headers)
+                if r.status_code != 200:
+                    break
+                items = extract_list_from_json(r.json())
+                if not items:
+                    break
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    price = round(float(it.get("price") or it.get("floor_price") or 0), 2)
+                    nft_id = str(it.get("id") or it.get("nft_id") or "")
+                    img = it.get("photo_url") or it.get("image") or ""
+                    if price <= 0 or not nft_id or not img:
+                        continue
+                    name = str(it.get("name") or it.get("collection_name") or "Gift").split("#")[0].strip()
+                    num = str(it.get("external_collection_number") or it.get("number") or "1")
+                    attrs = it.get("attributes") or []
+                    model = it.get("model") or next((a.get("value") for a in attrs if a.get("trait_type") == "Model"), "Original")
+                    backdrop = it.get("backdrop") or next((a.get("value") for a in attrs if a.get("trait_type") == "Backdrop"), "Emerald")
+                    symbol = it.get("symbol") or next((a.get("value") for a in attrs if a.get("trait_type") == "Symbol"), "Star")
+                    url = "https" + "://" + "t.me/portals/market?startapp=" + nft_id
+                    cards.append({
+                        "id": f"portals_{nft_id}",
+                        "name": name,
+                        "num": num,
+                        "numInt": int(num) if num.isdigit() else 1,
+                        "market": "Portals",
+                        "price": price,
+                        "floor": price,
+                        "onchain": False,
+                        "model": model,
+                        "backdrop": backdrop,
+                        "symbol": symbol,
+                        "image": img,
+                        "lottie": it.get("animation_url") or "",
+                        "bgGrad": "transparent",
+                        "url": url,
+                        "sellMarket": "MRKT",
+                        "sellPrice": round(price * 1.09, 2),
+                        "profit": round(price * 0.09, 2),
+                        "offers": [{"m": "Portals", "p": price, "url": url}]
+                    })
+                await asyncio.sleep(0.25)
+        print(f"[PORTALS] Выкачано реальных лотов по API-ключу: {len(cards)}", flush=True)
+    except Exception as e:
+        print(f"[PORTALS_ERR] {e}", flush=True)
+    return cards
+
 async def fetch_mrkt_real() -> list:
     cards = []
     app_origin = "https" + "://" + "cdn.tgmrkt" + ".io"
@@ -180,10 +264,9 @@ async def fetch_mrkt_real() -> list:
         "Referer": app_origin + "/"
     }
     try:
-        async with AsyncSession(impersonate="chrome131", timeout=20.0) as session:
+        async with AsyncSession(impersonate="chrome131", timeout=25.0) as session:
             auth_r = await session.post(f"{api_base}/api/v1/auth", json={"data": init_data}, headers=base_headers)
             if auth_r.status_code != 200:
-                print(f"[MRKT_AUTH_ERR] {auth_r.status_code}", flush=True)
                 return cards
 
             auth_json = auth_r.json()
@@ -192,10 +275,11 @@ async def fetch_mrkt_real() -> list:
                 return cards
 
             auth_headers = {**base_headers, "Authorization": f"Bearer {token}"}
+            await asyncio.sleep(1.6)
 
-            for offset in range(0, 3000, 150):
+            for offset in range(0, 1200, 50):
                 payload = {
-                    "count": 150,
+                    "count": 50,
                     "offset": offset,
                     "ordering": "Price",
                     "lowToHigh": True,
@@ -205,14 +289,14 @@ async def fetch_mrkt_real() -> list:
                     "symbolNames": []
                 }
                 r = await session.post(f"{api_base}/api/v1/gifts/saling", json=payload, headers=auth_headers)
+                if r.status_code == 429:
+                    await asyncio.sleep(4.0)
+                    r = await session.post(f"{api_base}/api/v1/gifts/saling", json=payload, headers=auth_headers)
                 if r.status_code != 200:
                     break
 
-                data = r.json()
-                items = extract_list_from_json(data)
+                items = extract_list_from_json(r.json())
                 if not items:
-                    if offset == 0:
-                        print(f"[MRKT_RAW] {str(data)[:200]}", flush=True)
                     break
 
                 for it in items:
@@ -255,34 +339,59 @@ async def fetch_mrkt_real() -> list:
                         "profit": round(sell_price - price, 2),
                         "offers": [{"m": "MRKT", "p": price, "url": url}]
                     })
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(1.5)
         print(f"[MRKT] Выкачано реальных лотов: {len(cards)}", flush=True)
     except Exception as e:
         print(f"[MRKT_ERR] {e}", flush=True)
     return cards
-async def fetch_fragment_and_portals() -> list:
+async def fetch_fragment_real() -> list:
     cards = []
-    # 1. Забираем реальные выставленные лоты с Fragment напрямую
-    frag_url = "https" + "://" + "fragment" + ".com/gifts"
+    seen_frag = set()
+    frag_slugs = [
+        "", "plushpepe", "durovscap", "lolpop", "deskcalendar", "scaredcat",
+        "preciouspeach", "astralshard", "spicedwine", "signetring", "vintagecigar",
+        "homemadecake", "hexpot", "instantramen", "snakebox", "xmasstocking",
+        "perfumebottle", "magicpotion", "kissedfrog", "berrybox", "eternalrose",
+        "diamondring", "crystalball", "skullflower", "trappedheart", "starnotepad"
+    ]
+    frag_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9"
+    }
     try:
-        async with httpx.AsyncClient(timeout=15.0, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}) as cl:
-            r = await cl.get(frag_url, params={"sort": "price_asc", "filter": "sale"})
-            if r.status_code == 200:
-                blocks = re.findall(r'href="/gift/([a-z0-9]+)-(\d+)"(.*?)</a>', r.text, re.S)
-                for slug, num, body in blocks[:500]:
-                    p_m = re.search(r'icon-ton[^>]*>.*?([\d,]+(?:\.\d+)?)', body, re.S)
-                    img_m = re.search(r'<img[^>]+src="([^"]+)"', body)
-                    title_m = re.search(r'tm-grid-item-title[^>]*>([^<]+)<', body)
-                    if not p_m or not img_m:
+        async with httpx.AsyncClient(timeout=15.0, headers=frag_headers, follow_redirects=True) as cl:
+            for s_name in frag_slugs:
+                path = f"/gifts/{s_name}" if s_name else "/gifts"
+                target = "https" + "://" + "fragment" + ".com" + path
+                r = await cl.get(target, params={"sort": "price_asc", "filter": "sale"})
+                if r.status_code != 200:
+                    continue
+                parts = r.text.split('/gift/')
+                for chunk in parts[1:60]:
+                    m_id = re.match(r'([a-z0-9_-]+)-(\d+)"', chunk)
+                    if not m_id:
                         continue
-                    price = round(float(p_m.group(1).replace(",", "")), 2)
+                    slug, num = m_id.group(1), m_id.group(2)
+                    key = f"{slug}_{num}"
+                    if key in seen_frag:
+                        continue
+                    card_html = chunk[:2500]
+                    m_price = re.search(r'icon-ton[^>]*>\s*([\d,]+(?:\.\d+)?)', card_html)
+                    if not m_price:
+                        continue
+                    price = round(float(m_price.group(1).replace(",", "")), 2)
                     if price <= 0:
                         continue
-                    name = (title_m.group(1).strip() if title_m else slug.capitalize()).split("#")[0].strip()
+                    m_img = re.search(r'src="(https://[^"]*fragment[^"]*\.(?:webp|png|jpg|svg))"', card_html)
+                    img = m_img.group(1) if m_img else f"https://fragment.com{slug}-{num}.medium.jpg"
+                    m_title = re.search(r'tm-grid-item-title[^>]*>([^<]+)', card_html)
+                    clean_name = m_title.group(1).strip() if m_title else slug.capitalize()
                     url = "https" + "://" + "fragment" + f".com/gift/{slug}-{num}"
+                    seen_frag.add(key)
                     cards.append({
-                        "id": f"frag_{slug}_{num}",
-                        "name": name,
+                        "id": f"frag_{key}",
+                        "name": clean_name,
                         "num": num,
                         "numInt": int(num) if num.isdigit() else 1,
                         "market": "Fragment",
@@ -292,92 +401,21 @@ async def fetch_fragment_and_portals() -> list:
                         "model": "Original",
                         "backdrop": "Fragment",
                         "symbol": "Star",
-                        "image": img_m.group(1),
+                        "image": img,
                         "lottie": "",
                         "bgGrad": "transparent",
                         "url": url,
-                        "sellMarket": "MRKT",
+                        "sellMarket": "Getgems",
                         "sellPrice": round(price * 1.09, 2),
                         "profit": round(price * 0.09, 2),
                         "offers": [{"m": "Fragment", "p": price, "url": url}]
                     })
-                print(f"[FRAGMENT] Выкачано реальных лотов: {len(cards)}", flush=True)
+                await asyncio.sleep(0.3)
+        print(f"[FRAGMENT] Выкачано реальных лотов: {len(cards)}", flush=True)
     except Exception as e:
         print(f"[FRAG_ERR] {e}", flush=True)
-
-    # 2. Забираем реальные лоты с Portals (пробуем сначала без прокси, затем с PROXY_URL если задан)
-    base_origin = "https" + "://" + "portal-market" + ".com"
-    init_data = await open_telegram_miniapp("portals", base_origin + "/")
-    if not init_data:
-        return cards
-
-    headers = {
-        "Authorization": f"tma {init_data}",
-        "Accept": "application/json",
-        "Origin": base_origin,
-        "Referer": base_origin + "/"
-    }
-    proxy_candidates = [None]
-    if PROXY_URL:
-        proxy_candidates.insert(0, {"http": PROXY_URL, "https": PROXY_URL})
-
-    for prx in proxy_candidates:
-        portals_count = 0
-        try:
-            async with AsyncSession(impersonate="chrome131", timeout=20.0, proxies=prx) as session:
-                for offset in range(0, 2500, 100):
-                    r = await session.get(
-                        f"{base_origin}/api/nfts/search",
-                        params={"offset": offset, "limit": 100, "status": "listed"},
-                        headers=headers
-                    )
-                    if r.status_code != 200:
-                        break
-                    items = extract_list_from_json(r.json())
-                    if not items:
-                        break
-                    for it in items:
-                        price = round(float(it.get("price") or 0), 2)
-                        nft_id = str(it.get("id") or "")
-                        img = it.get("photo_url") or it.get("image") or ""
-                        if price <= 0 or not nft_id or not img:
-                            continue
-                        name = str(it.get("name") or it.get("collection_name") or "Gift").split("#")[0].strip()
-                        num = str(it.get("external_collection_number") or it.get("number") or "1")
-                        attrs = it.get("attributes") or []
-                        model = it.get("model") or next((a.get("value") for a in attrs if a.get("trait_type") == "Model"), "Original")
-                        backdrop = it.get("backdrop") or next((a.get("value") for a in attrs if a.get("trait_type") == "Backdrop"), "Emerald")
-                        symbol = it.get("symbol") or next((a.get("value") for a in attrs if a.get("trait_type") == "Symbol"), "Star")
-                        url = "https" + "://" + "t.me/portals/market?startapp=" + nft_id
-                        cards.append({
-                            "id": f"portals_{nft_id}",
-                            "name": name,
-                            "num": num,
-                            "numInt": int(num) if num.isdigit() else 1,
-                            "market": "Portals",
-                            "price": price,
-                            "floor": price,
-                            "onchain": False,
-                            "model": model,
-                            "backdrop": backdrop,
-                            "symbol": symbol,
-                            "image": img,
-                            "lottie": "",
-                            "bgGrad": "transparent",
-                            "url": url,
-                            "sellMarket": "MRKT",
-                            "sellPrice": round(price * 1.09, 2),
-                            "profit": round(price * 0.09, 2),
-                            "offers": [{"m": "Portals", "p": price, "url": url}]
-                        })
-                        portals_count += 1
-                    await asyncio.sleep(0.2)
-            if portals_count > 0:
-                print(f"[PORTALS] Выкачано реальных лотов: {portals_count}", flush=True)
-                break
-        except Exception:
-            continue
     return cards
+
 async def check_user_subscribed(client: httpx.AsyncClient, user_id: int) -> bool:
     if not BOT_TOKEN or not CHANNEL_ID:
         return True
@@ -391,7 +429,6 @@ async def check_user_subscribed(client: httpx.AsyncClient, user_id: int) -> bool
     except Exception:
         pass
     return False
-
 async def send_bot_welcome_or_sub(client: httpx.AsyncClient, chat_id: int, user_id: int):
     base_tg = "https" + "://" + "api.telegram.org/bot" + BOT_TOKEN
     is_sub = await check_user_subscribed(client, user_id)
@@ -545,9 +582,10 @@ async def parse_all_collections_loop():
     async with httpx.AsyncClient(timeout=20.0, headers=headers) as client:
         while True:
             try:
+                portals_cards = await fetch_portals_real()
                 mrkt_cards = await fetch_mrkt_real()
-                frag_portals_cards = await fetch_fragment_and_portals()
-                live_direct = mrkt_cards + frag_portals_cards
+                frag_cards = await fetch_fragment_real()
+                live_direct = portals_cards + mrkt_cards + frag_cards
                 if live_direct:
                     random.shuffle(live_direct)
                     GIFTS_CACHE = live_direct
@@ -600,7 +638,7 @@ async def parse_all_collections_loop():
                 if merged:
                     random.shuffle(merged)
                     GIFTS_CACHE = merged
-                    print(f"[LIVE] Всего реальных лотов: {len(GIFTS_CACHE)} (MRKT: {len(mrkt_cards)}, Frag/Portals: {len(frag_portals_cards)}, Getgems: {len(onchain_cards)})", flush=True)
+                    print(f"[LIVE] Всего реальных лотов: {len(GIFTS_CACHE)} (Portals: {len(portals_cards)}, MRKT: {len(mrkt_cards)}, Frag: {len(frag_cards)}, Getgems: {len(onchain_cards)})", flush=True)
                     await check_and_send_sniper_alerts(client, GIFTS_CACHE)
 
             except Exception as e:
@@ -653,37 +691,3 @@ async def sync_alerts(request: Request):
         for a in user_list:
             USER_ALERTS.append({**a, "chat_id": chat_id})
     return {"ok": True}
-@app.get("/api/debug_markets")
-async def debug_markets():
-    out = {}
-    # 1. Проверяем MRKT
-    try:
-        app_o = "https" + "://" + "cdn.tgmrkt" + ".io"
-        api_b = "https" + "://" + "api.tgmrkt" + ".io"
-        init_d = await open_telegram_miniapp("mrkt", app_o + "/")
-        out["mrkt_init"] = bool(init_d)
-        if init_d:
-            async with AsyncSession(impersonate="chrome131", timeout=15.0) as s:
-                ar = await s.post(f"{api_b}/api/v1/auth", json={"data": init_d}, headers={"Origin": app_o, "Referer": app_o + "/"})
-                out["mrkt_auth"] = f"{ar.status_code}: {ar.text[:150]}"
-                if ar.status_code == 200:
-                    tk = ar.json().get("token") or ar.json().get("accessToken") or ""
-                    lr = await s.post(f"{api_b}/api/v1/gifts/saling", json={"count": 10, "offset": 0}, headers={"Authorization": f"Bearer {tk}", "Origin": app_o})
-                    out["mrkt_list"] = f"{lr.status_code}: {lr.text[:200]}"
-    except Exception as e:
-        out["mrkt_err"] = str(e)
-
-    # 2. Проверяем Portals
-    try:
-        p_o = "https" + "://" + "portal-market" + ".com"
-        p_init = await open_telegram_miniapp("portals", p_o + "/")
-        out["portals_init"] = bool(p_init)
-        if p_init:
-            prx = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
-            async with AsyncSession(impersonate="chrome131", timeout=15.0, proxies=prx) as s:
-                pr = await s.get(f"{p_o}/api/nfts/search", params={"offset": 0, "limit": 10}, headers={"Authorization": f"tma {p_init}", "Origin": p_o})
-                out["portals_list"] = f"{pr.status_code}: {pr.text[:200]}"
-    except Exception as e:
-        out["portals_err"] = str(e)
-
-    return out
