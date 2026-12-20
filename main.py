@@ -653,3 +653,37 @@ async def sync_alerts(request: Request):
         for a in user_list:
             USER_ALERTS.append({**a, "chat_id": chat_id})
     return {"ok": True}
+@app.get("/api/debug_markets")
+async def debug_markets():
+    out = {}
+    # 1. Проверяем MRKT
+    try:
+        app_o = "https" + "://" + "cdn.tgmrkt" + ".io"
+        api_b = "https" + "://" + "api.tgmrkt" + ".io"
+        init_d = await open_telegram_miniapp("mrkt", app_o + "/")
+        out["mrkt_init"] = bool(init_d)
+        if init_d:
+            async with AsyncSession(impersonate="chrome131", timeout=15.0) as s:
+                ar = await s.post(f"{api_b}/api/v1/auth", json={"data": init_d}, headers={"Origin": app_o, "Referer": app_o + "/"})
+                out["mrkt_auth"] = f"{ar.status_code}: {ar.text[:150]}"
+                if ar.status_code == 200:
+                    tk = ar.json().get("token") or ar.json().get("accessToken") or ""
+                    lr = await s.post(f"{api_b}/api/v1/gifts/saling", json={"count": 10, "offset": 0}, headers={"Authorization": f"Bearer {tk}", "Origin": app_o})
+                    out["mrkt_list"] = f"{lr.status_code}: {lr.text[:200]}"
+    except Exception as e:
+        out["mrkt_err"] = str(e)
+
+    # 2. Проверяем Portals
+    try:
+        p_o = "https" + "://" + "portal-market" + ".com"
+        p_init = await open_telegram_miniapp("portals", p_o + "/")
+        out["portals_init"] = bool(p_init)
+        if p_init:
+            prx = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
+            async with AsyncSession(impersonate="chrome131", timeout=15.0, proxies=prx) as s:
+                pr = await s.get(f"{p_o}/api/nfts/search", params={"offset": 0, "limit": 10}, headers={"Authorization": f"tma {p_init}", "Origin": p_o})
+                out["portals_list"] = f"{pr.status_code}: {pr.text[:200]}"
+    except Exception as e:
+        out["portals_err"] = str(e)
+
+    return out
