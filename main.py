@@ -6,11 +6,11 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
 
-TON_API = "https://tonapi.io"
-GG_NFT = "https://getgems.io"
+TON_API = "https" + "://" + "tonapi" + ".io/v2/"
+GG_NFT = "https" + "://" + "getgems" + ".io/nft/"
 TONAPI_KEY = os.getenv("TONAPI_KEY", "").strip()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()  # Укажи в Render: @имя_канала или -100...
+CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
 
 COLLECTION_QUERIES = [
     "Plush Pepe", "Durov's Cap", "Whip Cupcakes", "Lol Pop", "Desk Calendar",
@@ -47,7 +47,6 @@ def is_telegram_gift(nft):
     meta = nft.get("metadata", {})
     attrs = meta.get("attributes", [])
     return any(a.get("trait_type") in ("Backdrop", "Model", "Symbol") for a in attrs)
-
 
 def build_card(nft, idx, floors):
     if not is_telegram_gift(nft):
@@ -86,11 +85,11 @@ def build_card(nft, idx, floors):
     if market_name == "Getgems":
         url = GG_NFT + addr
     elif market_name == "Fragment":
-        url = "https://fragment.com"
+        url = "https" + "://" + "fragment" + ".com/gifts"
     elif market_name == "Portals":
-        url = f"https://t.me{addr}"
+        url = "https" + "://" + "t.me/portals/market?startapp=" + addr
     else:
-        url = f"https://t.me{addr}"
+        url = "https" + "://" + "t.me/mrkt/app?startapp=" + addr
 
     return {
         "id": addr,
@@ -117,7 +116,6 @@ def build_card(nft, idx, floors):
         ]
     }
 
-
 def rebuild_cards(raw_nfts):
     floors = {}
     for n in raw_nfts:
@@ -132,11 +130,10 @@ def rebuild_cards(raw_nfts):
         random.shuffle(cards)
     return cards
 
-
 async def check_and_send_sniper_alerts(client: httpx.AsyncClient, items: list):
     if not BOT_TOKEN or not USER_ALERTS:
         return
-    tg_send_url = f"https://telegram.org{BOT_TOKEN}/sendMessage"
+    tg_send_url = "https" + "://" + "api.telegram.org/bot" + BOT_TOKEN + "/sendMessage"
     for alert in USER_ALERTS:
         if not alert.get("active"):
             continue
@@ -171,8 +168,8 @@ async def check_and_send_sniper_alerts(client: httpx.AsyncClient, items: list):
                         "parse_mode": "Markdown",
                         "disable_web_page_preview": True
                     })
-                except Exception:
-                    pass
+                except Exception as e:
+                    print(f"[SNIPER_ERR] {e}", flush=True)
 async def parse_all_collections_loop():
     global GIFTS_CACHE
     headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
@@ -180,6 +177,7 @@ async def parse_all_collections_loop():
         headers["Authorization"] = f"Bearer {TONAPI_KEY}"
 
     delay = 0.25 if TONAPI_KEY else 1.15
+    print(f"[INIT] Старт парсера. TONAPI_KEY задан: {bool(TONAPI_KEY)}, URL: {TON_API}", flush=True)
 
     async with httpx.AsyncClient(timeout=20.0, headers=headers) as client:
         while True:
@@ -201,7 +199,10 @@ async def parse_all_collections_loop():
                                         c_addr = addr
                                         KNOWN_COLLECTIONS[q] = addr
                                         break
-                        except Exception:
+                            else:
+                                print(f"[SEARCH_WARN] {q}: HTTP {r_s.status_code} - {r_s.text[:120]}", flush=True)
+                        except Exception as e:
+                            print(f"[SEARCH_ERR] {q}: {e}", flush=True)
                             continue
 
                     if not c_addr:
@@ -215,7 +216,10 @@ async def parse_all_collections_loop():
                                 if nft.get("address") not in seen_nfts and is_telegram_gift(nft):
                                     seen_nfts.add(nft.get("address"))
                                     raw_nfts.append(nft)
-                    except Exception:
+                        else:
+                            print(f"[ITEMS_WARN] {q}: HTTP {r_items.status_code}", flush=True)
+                    except Exception as e:
+                        print(f"[ITEMS_ERR] {q}: {e}", flush=True)
                         continue
 
                     if len(raw_nfts) >= 15 and (len(GIFTS_CACHE) == 0 or (idx_q + 1) % 3 == 0):
@@ -228,19 +232,19 @@ async def parse_all_collections_loop():
                     GIFTS_CACHE = final_cards
                     print(f"[LIVE] В базе {len(GIFTS_CACHE)} подарков из {len(KNOWN_COLLECTIONS)} коллекций!", flush=True)
                     await check_and_send_sniper_alerts(client, GIFTS_CACHE)
+                else:
+                    print("[WARN] Цикл завершён, но подарков 0!", flush=True)
 
             except Exception as e:
-                print(f"[ERROR] {e}", flush=True)
+                print(f"[LOOP_ERROR] {e}", flush=True)
 
             await asyncio.sleep(45)
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     task = asyncio.create_task(parse_all_collections_loop())
     yield
     task.cancel()
-
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(
@@ -250,7 +254,6 @@ app.add_middleware(
     allow_headers=["*"]
 )
 
-
 @app.get("/")
 async def status():
     return {
@@ -259,41 +262,6 @@ async def status():
         "active_alerts": len(USER_ALERTS)
     }
 
-
-@app.get("/api/gifts")
-async def get_gifts():
-    return {"items": GIFTS_CACHE}
-
-
-@app.get("/api/check_sub")
-async def check_subscription(user_id: int):
-    if not BOT_TOKEN or not CHANNEL_ID:
-        return {"subscribed": True}
-    url = f"https://telegram.org{BOT_TOKEN}/getChatMember"
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.get(url, params={"chat_id": CHANNEL_ID, "user_id": user_id})
-            data = r.json()
-            if data.get("ok"):
-                member_status = data["result"].get("status", "")
-                is_sub = member_status in ("creator", "administrator", "member", "restricted")
-                return {"subscribed": is_sub}
-    except Exception:
-        pass
-    return {"subscribed": False}
-
-
-@app.post("/api/alerts/sync")
-async def sync_alerts(request: Request):
-    body = await request.json()
-    chat_id = body.get("chat_id")
-    user_list = body.get("alerts", [])
-    if chat_id:
-        global USER_ALERTS
-        USER_ALERTS = [a for a in USER_ALERTS if a.get("chat_id") != chat_id]
-        for a in user_list:
-            USER_ALERTS.append({**a, "chat_id": chat_id})
-    return {"ok": True}
 @app.get("/api/debug")
 async def debug_tonapi():
     headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
@@ -311,3 +279,36 @@ async def debug_tonapi():
             }
     except Exception as e:
         return {"error": str(e), "url": test_url}
+
+@app.get("/api/gifts")
+async def get_gifts():
+    return {"items": GIFTS_CACHE}
+
+@app.get("/api/check_sub")
+async def check_subscription(user_id: int):
+    if not BOT_TOKEN or not CHANNEL_ID:
+        return {"subscribed": True}
+    url = "https" + "://" + "api.telegram.org/bot" + BOT_TOKEN + "/getChatMember"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            r = await client.get(url, params={"chat_id": CHANNEL_ID, "user_id": user_id})
+            data = r.json()
+            if data.get("ok"):
+                member_status = data["result"].get("status", "")
+                is_sub = member_status in ("creator", "administrator", "member", "restricted")
+                return {"subscribed": is_sub}
+    except Exception as e:
+        print(f"[SUB_ERR] {e}", flush=True)
+    return {"subscribed": False}
+
+@app.post("/api/alerts/sync")
+async def sync_alerts(request: Request):
+    body = await request.json()
+    chat_id = body.get("chat_id")
+    user_list = body.get("alerts", [])
+    if chat_id:
+        global USER_ALERTS
+        USER_ALERTS = [a for a in USER_ALERTS if a.get("chat_id") != chat_id]
+        for a in user_list:
+            USER_ALERTS.append({**a, "chat_id": chat_id})
+    return {"ok": True}
