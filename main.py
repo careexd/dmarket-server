@@ -171,42 +171,31 @@ async def fetch_portals_real() -> list:
     if not PORTALS_API_KEY:
         return cards
 
-    base_urls = [
-        "https" + "://" + "api.portal-market" + ".com",
-        "https" + "://" + "portal-market" + ".com/api"
-    ]
-    headers_variants = [
-        {"X-Api-Key": PORTALS_API_KEY, "Accept": "application/json"},
-        {"Authorization": f"Bearer {PORTALS_API_KEY}", "Accept": "application/json"},
-        {"Authorization": PORTALS_API_KEY, "Accept": "application/json"}
-    ]
+    api_url = "https" + "://" + "portal-market" + ".com/partners/nfts/search"
+    headers = {
+        "Authorization": f"partners {PORTALS_API_KEY}",
+        "Accept": "application/json"
+    }
 
     try:
-        async with AsyncSession(impersonate="chrome131", timeout=20.0) as session:
-            working_url, working_headers = None, None
-            for b_url in base_urls:
-                for h_var in headers_variants:
-                    try:
-                        test_r = await session.get(f"{b_url}/nfts/search", params={"offset": 0, "limit": 20, "status": "listed"}, headers=h_var)
-                        if test_r.status_code == 200:
-                            working_url, working_headers = f"{b_url}/nfts/search", h_var
-                            break
-                    except Exception:
-                        continue
-                if working_url:
-                    break
-
-            if not working_url:
-                print("[PORTALS] Ключ не подошёл к стандартным роутам, проверяем через httpx...", flush=True)
-                return cards
-
-            for offset in range(0, 2000, 100):
-                r = await session.get(working_url, params={"offset": offset, "limit": 100, "status": "listed"}, headers=working_headers)
+        async with AsyncSession(impersonate="chrome131", timeout=25.0) as session:
+            for offset in range(0, 1500, 100):
+                r = await session.get(
+                    api_url,
+                    params={"offset": offset, "limit": 100, "status": "listed"},
+                    headers=headers
+                )
+                if r.status_code == 429:
+                    await asyncio.sleep(2.5)
+                    r = await session.get(api_url, params={"offset": offset, "limit": 100, "status": "listed"}, headers=headers)
                 if r.status_code != 200:
+                    print(f"[PORTALS_HTTP] {r.status_code}: {r.text[:160]}", flush=True)
                     break
+
                 items = extract_list_from_json(r.json())
                 if not items:
                     break
+
                 for it in items:
                     if not isinstance(it, dict):
                         continue
@@ -243,8 +232,8 @@ async def fetch_portals_real() -> list:
                         "profit": round(price * 0.09, 2),
                         "offers": [{"m": "Portals", "p": price, "url": url}]
                     })
-                await asyncio.sleep(0.25)
-        print(f"[PORTALS] Выкачано реальных лотов по API-ключу: {len(cards)}", flush=True)
+                await asyncio.sleep(1.25)
+        print(f"[PORTALS] Выкачано реальных лотов по Partners API: {len(cards)}", flush=True)
     except Exception as e:
         print(f"[PORTALS_ERR] {e}", flush=True)
     return cards
@@ -277,26 +266,26 @@ async def fetch_mrkt_real() -> list:
             auth_headers = {**base_headers, "Authorization": f"Bearer {token}"}
             await asyncio.sleep(1.6)
 
-            for offset in range(0, 1200, 50):
+            for offset in range(0, 1000, 50):
                 payload = {
                     "count": 50,
                     "offset": offset,
                     "ordering": "Price",
-                    "lowToHigh": True,
-                    "collectionNames": [],
-                    "modelNames": [],
-                    "backdropNames": [],
-                    "symbolNames": []
+                    "lowToHigh": True
                 }
                 r = await session.post(f"{api_base}/api/v1/gifts/saling", json=payload, headers=auth_headers)
                 if r.status_code == 429:
                     await asyncio.sleep(4.0)
                     r = await session.post(f"{api_base}/api/v1/gifts/saling", json=payload, headers=auth_headers)
                 if r.status_code != 200:
+                    print(f"[MRKT_STOP] {r.status_code}: {r.text[:140]}", flush=True)
                     break
 
-                items = extract_list_from_json(r.json())
+                data = r.json()
+                items = extract_list_from_json(data)
                 if not items:
+                    if offset == 0:
+                        print(f"[MRKT_KEYS] {list(data.keys()) if isinstance(data, dict) else type(data)}", flush=True)
                     break
 
                 for it in items:
